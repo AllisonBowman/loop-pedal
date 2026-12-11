@@ -1,0 +1,4 @@
+{
+  "description": "Breadboard: a pane showing every settings layer, a passive tool.check observer, and profile edits with undo.",
+  "modules": ["./register.tsx"]
+}

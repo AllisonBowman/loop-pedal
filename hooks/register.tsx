@@ -1,0 +1,2026 @@
+// Breadboard: every Claude Code settings layer on one board, live.
+//
+// - A pane (/breadboard) with six tabs: Start, Settings, To check, History,
+//   Presets and Ask. A band above the prompt opens it with one press.
+// - A passive observer on `tool.check` that records which rule or hook decided
+//   each tool call. It never changes a verdict: it returns what core decided.
+// - Edits go to the settings files with a version check, are journalled per
+//   project, and can be undone. Anything that loosens safety, or that writes
+//   a hook, needs a second, explicit press that shows exactly what changes.
+// - Breadboard's own store is treated as untrusted input: anything read back
+//   from it is checked against the real settings paths and the profiles' own
+//   rules before it is written anywhere.
+//
+// The host reads `on(...)` and `$.noun.method(...)` from source, so they are
+// spelled literally, and helpers that take `$` are top-level functions.
+
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, ElementTable, Register } from 'claude-code'
+
+import type { ActivityRow, BoardTab, Draft, Live, Mechanic, Recording, SnapshotLoop, SnapshotPedal, SnapshotPlaying, Pending, Snapshot, SnapshotApplied, SnapshotLayer, SnapshotParked } from '../types'
+import {
+  EDITABLE,
+  MECHANIC_SYSTEM,
+  MODE_TEXT,
+  PROFILES,
+  SOURCES,
+  SOURCE_LABEL,
+  SOURCE_ROLE,
+  applyPatch,
+  briefing,
+  classifyCommand,
+  classifyRule,
+  commandPrefix,
+  countFriction,
+  describeItem,
+  describeUndo,
+  direction,
+  effective,
+  hookScriptPath,
+  inventory,
+  invertOp,
+  isGateHook,
+  lint,
+  missingRules,
+  parseUndoOp,
+  profileRules,
+  rawSubjectOf,
+  redact,
+  removeHook,
+  removeRule,
+  restoreHook,
+  revertPatch,
+  sanitiseApplied,
+  setKey,
+  setupCounts,
+  startingMode,
+  subjectOf,
+  suggestions,
+} from './engine'
+import type { Applied, FrictionCount, HookItem, Item, Layer, PhoneKey, Source, UndoOp } from './engine'
+import { PEDAL_BEAT, checkName, checkPedal, describeHooksOp, invertHooksOp, loopFindings, loopHooks, missingPedals, parseHooksOp, parseLoop, pedalOfHook, pedalText, playLoop, sanitisePlayRecord, stopLoop, suggestPedals, toHook } from './loop'
+import type { HooksOp, Pedal, PlayRecord } from './loop'
+import { loopAlt, loopSvg } from './loopsvg'
+import type { LoopPicture, PictureBeat } from './loopsvg'
+
+type $T = EngineInterface
+type Els = ElementTable
+
+const PANE = 'loop-pedal'
+const REFRESH_MS = 4000
+const ACTIVITY_MAX = 150
+const JOURNAL_MAX = 30
+
+const tabAtom = atom({ plugin: 'loop-pedal', key: 'tab' } as const, 'loop' as BoardTab)
+/** Where Claude is in the loop right now: drives the live beat on the Loop tab and the band. */
+const liveAtom = atom({ plugin: 'loop-pedal', key: 'live' } as const, { phase: 'idle', tool: '', subject: '', laps: 0 } as Live)
+const snapAtom = atom({ plugin: 'loop-pedal', key: 'snapshot' } as const, null as Snapshot | null, { shape: 'snap-3' })
+const recordingAtom = atom({ plugin: 'loop-pedal', key: 'recording' } as const, { on: false, turn: 0, steps: [] } as Recording)
+const draftAtom = atom({ plugin: 'loop-pedal', key: 'draft' } as const, null as Draft | null)
+const activityAtom = atom({ plugin: 'loop-pedal', key: 'activity' } as const, [] as ActivityRow[], { shape: 'act-2' })
+const confirmAtom = atom({ plugin: 'loop-pedal', key: 'confirm' } as const, null as Pending | null)
+const noticeAtom = atom({ plugin: 'loop-pedal', key: 'notice' } as const, '')
+const mechanicAtom = atom({ plugin: 'loop-pedal', key: 'mechanic' } as const, { status: 'idle', question: '', answer: '' } as Mechanic)
+
+// Module variables: rebuilt at each reload, which is fine (they are caches).
+let paths: Paths | null = null
+let signature = ''
+
+type Paths = { root: string; projectRoot: string; home: string; files: Record<'user' | 'project' | 'local', string> }
+
+/**
+ * A change to Breadboard's own store that goes with a file edit. Deltas are
+ * semantic (add this row, set this profile), not whole-value snapshots, so
+ * undoing one never wipes out changes made since in another project.
+ */
+type StoreDelta =
+  | { kind: 'park'; row: SnapshotParked }
+  | { kind: 'unpark'; row: SnapshotParked }
+  | { kind: 'profile'; key: string; id: string; before: SnapshotApplied | null; after: SnapshotApplied | null }
+  | { kind: 'playing'; key: string; id: string; before: PlayRecord | null; after: PlayRecord | null }
+
+/**
+ * One undoable edit. It records what Breadboard did (the rules or hook it
+ * added or removed), never the file's text, so nothing else in your settings
+ * (an env key, a token) is copied into the store. Undo inverts it against the
+ * file as it is now, which keeps edits made since.
+ */
+type JournalEntry = {
+  at: number
+  path: string
+  label: string
+  op: UndoOp | HooksOp
+  store?: StoreDelta[]
+}
+
+type Edit = { next: Record<string, unknown>; op: UndoOp | HooksOp; store?: StoreDelta[] }
+
+const isHooksOp = (op: UndoOp | HooksOp): op is HooksOp => op.kind === 'add-hooks' || op.kind === 'remove-hooks'
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+async function applyDelta($: $T, d: StoreDelta, isUndo: boolean): Promise<void> {
+  if (d.kind === 'park' || d.kind === 'unpark') {
+    const adding = (d.kind === 'park') !== isUndo
+    const list = ((await $.store.get('parked')) as SnapshotParked[] | undefined) ?? []
+    const without = Array.isArray(list) ? list.filter(x => x?.parkId !== d.row.parkId) : []
+    await $.store.set('parked', adding ? [...without, d.row] : without)
+    return
+  }
+  const value = isUndo ? d.before : d.after
+  const all = { ...(((await $.store.get(d.key)) as Record<string, unknown> | undefined) ?? {}) }
+  if (value) all[d.id] = value
+  else delete all[d.id]
+  await $.store.set(d.key, all)
+}
+
+async function resolvePaths($: $T): Promise<Paths> {
+  if (paths) return paths
+  const root = await $.session.root()
+  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? ''
+  const configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`
+  let projectRoot = root
+  try {
+    const git = await $.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 5000 })
+    const top = git.stdout.trim()
+    // Claude Code keeps the local file at the repository root, except when that root is your home folder.
+    if (git.exitCode === 0 && top && top !== home) projectRoot = top
+  } catch {
+    // not a git repository
+  }
+  paths = {
+    root,
+    projectRoot,
+    home,
+    files: {
+      user: `${configDir}/settings.json`,
+      project: `${root}/.claude/settings.json`,
+      local: `${projectRoot}/.claude/settings.local.json`,
+    },
+  }
+  return paths
+}
+
+/** Breadboard only ever writes the three settings files of this session. */
+function isSettingsPath(p: Paths, path: string): boolean {
+  return path === p.files.user || path === p.files.project || path === p.files.local
+}
+
+type JsonFile = { exists: boolean; version: number | null; text: string; json: Record<string, unknown>; isBroken: boolean }
+
+async function readJsonFile($: $T, path: string): Promise<JsonFile> {
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (!stat) return { exists: false, version: 0, text: '', json: {}, isBroken: false }
+  const text = await $.fs.read(path)
+  const version = typeof stat.version === 'number' ? stat.version : null
+  try {
+    const parsed: unknown = text.trim() ? JSON.parse(text) : {}
+    const isObject = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    return { exists: true, version, text, json: isObject ? (parsed as Record<string, unknown>) : {}, isBroken: !isObject }
+  } catch {
+    return { exists: true, version, text, json: {}, isBroken: true }
+  }
+}
+
+function journalKey(p: Paths): string {
+  return `journal:${p.projectRoot}`
+}
+
+function sourceOf(p: Paths, path: string): 'user' | 'project' | 'local' | null {
+  return path === p.files.user ? 'user' : path === p.files.project ? 'project' : path === p.files.local ? 'local' : null
+}
+
+/**
+ * Change one settings file through `fn`, only if nobody changed it since we
+ * read it, and journal what the change did (with any store changes) so it
+ * can be undone. `fn` returns null when there is nothing to change.
+ */
+async function editFile(
+  $: $T,
+  path: string,
+  label: string,
+  fn: (json: Record<string, unknown>) => Edit | null,
+): Promise<{ ok: boolean; message: string }> {
+  const p = await resolvePaths($)
+  if (!isSettingsPath(p, path)) return { ok: false, message: `Refused: ${path} is not one of this session's settings files.` }
+  const file = await readJsonFile($, path)
+  if (file.isBroken) return { ok: false, message: `${path} isn't valid JSON, so Breadboard won't touch it. Fix it by hand first.` }
+  if (file.version === null) return { ok: false, message: `Can't tell whether ${path} changed since it was read, so Breadboard won't write it.` }
+  const edit = fn(file.json)
+  if (edit === null) return { ok: false, message: 'Nothing to change: it may already be gone. Board refreshed.' }
+  const store = edit.store ?? []
+  const text = `${JSON.stringify(edit.next, null, 2)}\n`
+  // Store first (a parked hook is saved before it leaves the file), rolled back if the write fails.
+  for (const d of store) await applyDelta($, d, false)
+  const written = await $.fs.write(path, text, { ifVersion: file.exists ? file.version : 0 }).catch(() => ({ isSet: false }))
+  if (!written.isSet) {
+    for (const d of [...store].reverse()) await applyDelta($, d, true)
+    return { ok: false, message: 'That file changed while you were looking (or could not be written). Board refreshed: press again.' }
+  }
+  const key = journalKey(p)
+  const journal = ((await $.store.get(key)) as JournalEntry[] | undefined) ?? []
+  journal.push({ at: await $.clock.now(), path, label, op: edit.op, store })
+  await $.store.set(key, journal.slice(-JOURNAL_MAX))
+  return { ok: true, message: `${label}. Claude Code picks this up live; Undo puts it back.` }
+}
+
+/**
+ * Undo Breadboard's last edit in this project. The entry comes from the store,
+ * so it is checked first, and what it would do is judged from the operation
+ * itself: anything that loosens or writes a hook waits for `confirmAt`, the
+ * entry the person was shown.
+ */
+async function undoLast($: $T, confirmAt: number | null): Promise<string> {
+  const p = await resolvePaths($)
+  const key = journalKey(p)
+  const journal = ((await $.store.get(key)) as JournalEntry[] | undefined) ?? []
+  const last = Array.isArray(journal) ? journal.at(-1) : undefined
+  if (!last) return 'Nothing to undo in this project.'
+  const source = typeof last.path === 'string' ? sourceOf(p, last.path) : null
+  // A loop's pedals are journalled as one op for several hooks; everything else as before.
+  const op: UndoOp | HooksOp | null = parseUndoOp(last.op) ?? parseHooksOp(last.op)
+  // An entry without a numeric time could never be confirmed, and would jam the list.
+  if (!source || !op || typeof last.at !== 'number' || !Number.isFinite(last.at)) {
+    await $.store.set(key, journal.slice(0, -1))
+    return "Dropped an undo entry that pointed outside this session's settings files or wasn't one Breadboard can read."
+  }
+  const what = isHooksOp(op) ? describeHooksOp(op) : describeUndo(op)
+  if (what.loosens && confirmAt !== last.at) {
+    await setPending($, { kind: 'undo', arg: String(last.at), text: `Undo "${last.label}"? That ${what.text} in ${last.path}.` })
+    return ''
+  }
+  const file = await readJsonFile($, last.path)
+  if (file.isBroken || file.version === null) return `${last.path} can't be read safely right now, so nothing was undone.`
+  const next = isHooksOp(op) ? invertHooksOp(file.json, op) : invertOp(file.json, op, source)
+  if (next !== null) {
+    const done = await $.fs.write(last.path, `${JSON.stringify(next, null, 2)}\n`, { ifVersion: file.exists ? file.version : 0 }).catch(() => ({ isSet: false }))
+    if (!done.isSet) return 'That file changed while undoing. Press Undo again.'
+  }
+  for (const d of [...(last.store ?? [])].reverse()) await applyDelta($, d, true)
+  await $.store.set(key, journal.slice(0, -1))
+  return next === null ? `Undone: ${last.label} (the file already had it that way).` : `Undone: ${last.label}.`
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot: read every layer, lint, and gather what the pane shows
+// ---------------------------------------------------------------------------
+
+async function readParked($: $T, p: Paths): Promise<SnapshotParked[]> {
+  const raw = (await $.store.get('parked')) as SnapshotParked[] | undefined
+  if (!Array.isArray(raw)) return []
+  // Untrusted: keep only well-formed rows that point at this session's settings files.
+  return raw.filter(
+    x => x && typeof x.parkId === 'string' && typeof x.event === 'string' && typeof x.path === 'string' && isSettingsPath(p, x.path) && x.handler && typeof x.handler === 'object',
+  )
+}
+
+async function readProfiles($: $T, p: Paths): Promise<Snapshot['profiles']> {
+  const raw = ((await $.store.get(`profiles:${p.files.local}`)) as Snapshot['profiles'] | undefined) ?? {}
+  const out: Snapshot['profiles'] = {}
+  for (const [id, a] of Object.entries(raw)) {
+    if (!a || !PROFILES.some(x => x.id === id)) continue
+    const clean = sanitiseApplied(id, { allow: a.allow ?? [], ask: a.ask ?? [], deny: a.deny ?? [] })
+    out[id] = { ...clean, at: Number(a.at) || 0 }
+  }
+  return out
+}
+
+async function buildSnapshot($: $T): Promise<Snapshot> {
+  const p = await resolvePaths($)
+  const layers: SnapshotLayer[] = []
+  for (const source of SOURCES) {
+    if (source === 'policy' || source === 'flag') {
+      const settings = (await $.settings.read({ source })) as Record<string, unknown>
+      if (settings && Object.keys(settings).length > 0) layers.push({ source, settings })
+      continue
+    }
+    const path = p.files[source]
+    const file = await readJsonFile($, path)
+    if (file.exists) layers.push({ source, path, settings: file.json, isBroken: file.isBroken || undefined })
+  }
+
+  // Which hook scripts are missing on disk.
+  const missing = new Set<string>()
+  for (const item of inventory(layers as Layer[])) {
+    if (item.kind !== 'hook' || typeof item.handler.command !== 'string') continue
+    const script = hookScriptPath(item.handler.command)
+    if (!script) continue
+    const real = script
+      .replace(/^\$\{?CLAUDE_PROJECT_DIR\}?/, p.root)
+      .replace(/^(\$\{HOME\}|\$HOME|~)/, p.home)
+    const exists = await $.fs.exists(real).catch(() => true)
+    if (!exists) missing.add(script)
+  }
+
+  const parked = await readParked($, p)
+  const profiles = await readProfiles($, p)
+  const local = layers.find(l => l.source === 'local')?.settings ?? {}
+  const findings = lint(layers as Layer[], { missingScripts: missing })
+  for (const [id, applied] of Object.entries(profiles)) {
+    // Judged against everything the profile stands for, including rules that
+    // were already there or that another profile added first.
+    const gone = missingRules(local, profileRules(id, applied))
+    applied.missing = gone
+    if (gone.length > 0) {
+      const name = PROFILES.find(x => x.id === id)?.name ?? id
+      findings.unshift({
+        id: `profile-missing:${id}`,
+        severity: 'high',
+        title: `${name} is on, but ${gone.length} of its rules are gone from settings.local.json`,
+        detail: `Something removed them since ${name} was applied (an edit, the agent, or another tool): ${gone.slice(0, 4).join(', ')}${gone.length > 4 ? '…' : ''}. Turn ${name} off and on again to put them back.`,
+        itemIds: [],
+      })
+    }
+  }
+  const loops = await readLoops($)
+  const playingRaw = await readPlayingRaw($, p)
+  const playing: Record<string, SnapshotPlaying> = {}
+  for (const [id, raw] of Object.entries(playingRaw)) {
+    const record = sanitisePlayRecord(raw)
+    if (record) playing[id] = { ...record, missing: missingPedals(local, record).length }
+  }
+  findings.push(...loopFindings(layers.find(l => l.source === 'local') as Layer | undefined, playingRaw))
+  const counts = ((await $.store.get(`friction:${p.projectRoot}`)) as Record<string, FrictionCount> | undefined) ?? {}
+  const allows = inventory(layers as Layer[]).flatMap(i => (i.kind === 'rule' && i.list === 'allow' ? [i.rule] : []))
+
+  return {
+    at: await $.clock.now(),
+    root: p.root,
+    layers,
+    findings,
+    parked,
+    profiles,
+    suggestions: suggestions(counts, allows),
+    loops,
+    playing,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loops: saved in Loop Pedal's store (yours, every project); playing per project
+// ---------------------------------------------------------------------------
+
+const LOOPS_KEY = 'loops'
+const playingKey = (p: Paths): string => `playing:${p.files.local}`
+
+/** Saved loops, each checked again: the store is untrusted. */
+async function readLoops($: $T): Promise<SnapshotLoop[]> {
+  const raw = await $.store.get(LOOPS_KEY)
+  const map = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const out: SnapshotLoop[] = []
+  for (const [id, x] of Object.entries(map)) {
+    const parsed = parseLoop(x)
+    if (parsed && parsed.loop.id === id) out.push({ id, name: parsed.loop.name, pedals: parsed.loop.pedals, dropped: parsed.dropped })
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name))
+}
+
+async function readPlayingRaw($: $T, p: Paths): Promise<Record<string, unknown>> {
+  const raw = await $.store.get(playingKey(p))
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+}
+
+async function refresh($: $T, force = false): Promise<void> {
+  const snap = await buildSnapshot($)
+  const sig = JSON.stringify([snap.layers, snap.parked, snap.profiles, snap.suggestions, snap.findings.map(f => f.id), snap.loops, snap.playing])
+  if (!force && sig === signature) return
+  signature = sig
+  await update($, snapAtom, () => snap)
+}
+
+function itemsOf(snap: Snapshot | null): Item[] {
+  return snap ? inventory(snap.layers as Layer[]) : []
+}
+
+function hookText(h: { event: string; matcher: string; handler: Record<string, unknown> }): string {
+  const what = String(h.handler.command ?? h.handler.url ?? h.handler.prompt ?? h.handler.type ?? '')
+  return `${h.event}${h.matcher ? ` [${h.matcher}]` : ''} → ${what}`
+}
+
+// ---------------------------------------------------------------------------
+// Actions (all called from onPress handlers or commands, never while drawing)
+// ---------------------------------------------------------------------------
+
+async function say($: $T, text: string): Promise<void> {
+  await update($, noticeAtom, () => text)
+}
+
+async function setPending($: $T, pending: Pending | null): Promise<void> {
+  await update($, confirmAtom, () => pending)
+}
+
+/** Every action starts by clearing any pending confirmation, so a banner can't outlive what it describes. */
+async function begin($: $T): Promise<void> {
+  await setPending($, null)
+}
+
+async function parkHook($: $T, itemId: string, isConfirmed: boolean): Promise<void> {
+  if (!isConfirmed) await begin($)
+  const snap = await read($, snapAtom)
+  const item = itemsOf(snap).find((i): i is HookItem => i.kind === 'hook' && i.id === itemId)
+  if (!item) return say($, 'That script is gone already. Board refreshed.')
+  if (!EDITABLE.has(item.source)) return say($, `${SOURCE_LABEL[item.source].split(' (')[0]} is locked, so Breadboard can't change it.`)
+  if (!isConfirmed) {
+    const gate = isGateHook(item) ? ' It is a gate on what Claude does, so parking it turns that check off.' : ''
+    await setPending($, { kind: 'park', arg: itemId, text: `Switch this script off in ${SOURCE_LABEL[item.source].split(' (')[0]}? Breadboard keeps a copy so you can switch it back on. ${hookText(item)}.${gate}` })
+    return say($, '')
+  }
+  const p = await resolvePaths($)
+  const path = p.files[item.source as 'user' | 'project' | 'local']
+  const now = await $.clock.now()
+  const row: SnapshotParked = {
+    parkId: `${now}|${path}|${item.id}`,
+    path,
+    id: item.id,
+    source: item.source,
+    event: item.event,
+    matcher: item.matcher,
+    handler: item.handler as Record<string, unknown>,
+    parkedAt: now,
+  }
+  const hook = { event: item.event, matcher: item.matcher, handler: item.handler }
+  // The parked row is saved with the file edit, as one journalled change, so nothing is lost if either fails.
+  const { message } = await editFile($, path, `Parked ${item.event} hook from ${SOURCE_LABEL[item.source].split(' (')[0]}`, json => {
+    const next = removeHook(json, item)
+    return next && { next, op: { kind: 'remove-hook', hook }, store: [{ kind: 'park', row }] }
+  })
+  await refresh($, true)
+  await say($, message)
+}
+
+async function unparkHook($: $T, parkId: string, isConfirmed: boolean): Promise<void> {
+  if (!isConfirmed) await begin($)
+  const p = await resolvePaths($)
+  const parked = await readParked($, p)
+  const hook = parked.find(x => x.parkId === parkId)
+  if (!hook) return say($, 'That script is already back on.')
+  if (!isConfirmed) {
+    await setPending($, { kind: 'restore', arg: parkId, text: `Switch this script back on in ${hook.path}? It will run with your permissions: ${hookText(hook)}` })
+    return say($, '')
+  }
+  const handler = hook.handler as HookItem['handler']
+  const { message } = await editFile($, hook.path, `Restored ${hook.event} hook`, json => ({
+    next: restoreHook(json, { ...hook, handler }),
+    op: { kind: 'add-hook', hook: { event: hook.event, matcher: hook.matcher, handler } },
+    store: [{ kind: 'unpark', row: hook }],
+  }))
+  await refresh($, true)
+  await say($, message)
+}
+
+/** Removing an allow rule only ever tightens, so it needs no confirmation. */
+async function dropAllowRule($: $T, itemId: string): Promise<void> {
+  await begin($)
+  const item = itemsOf(await read($, snapAtom)).find(i => i.kind === 'rule' && i.id === itemId)
+  if (!item || item.kind !== 'rule' || item.list !== 'allow') return say($, 'That rule is gone already.')
+  if (!EDITABLE.has(item.source)) return say($, `${SOURCE_LABEL[item.source].split(' (')[0]} is locked, so Breadboard can't change it.`)
+  const p = await resolvePaths($)
+  const { message } = await editFile($, p.files[item.source as 'user' | 'project' | 'local'], `Removed allow rule ${item.rule}`, json => {
+    const next = removeRule(json, 'allow', item.rule)
+    return next && { next, op: { kind: 'remove-rules', rules: { allow: [item.rule], ask: [], deny: [] } } }
+  })
+  await refresh($, true)
+  await say($, message)
+}
+
+const LISTS = ['allow', 'ask', 'deny'] as const
+const noRules = (): Applied => ({ allow: [], ask: [], deny: [] })
+const countRules = (a: Applied) => a.allow.length + a.ask.length + a.deny.length
+
+/** Store changes made without a file edit (nothing in the file needed to change). */
+async function applyDeltasNow($: $T, deltas: StoreDelta[]): Promise<void> {
+  for (const d of deltas) await applyDelta($, d, false)
+}
+
+async function applyProfile($: $T, id: string, pending: Pending | null): Promise<void> {
+  if (!pending) await begin($)
+  const snap = await read($, snapAtom)
+  const p = await resolvePaths($)
+  const profile = PROFILES.find(x => x.id === id)
+  if (!profile || !snap) return
+  // Sprint's rules are frozen at the moment you were asked, not recomputed at confirm time.
+  const patch = id === 'sprint' ? { allow: pending?.rules ?? snap.suggestions.flatMap(s => s.rules) } : profile.patch
+  const dir = direction(patch)
+  if (dir === 'none') return say($, 'Nothing to add yet: Sprint learns from commands you approve again and again.')
+  if ((dir === 'loosen' || dir === 'mixed') && !pending) {
+    await setPending($, { kind: 'profile', arg: id, rules: patch.allow ?? [], text: `${profile.name} will allow, without asking: ${(patch.allow ?? []).join(', ')}. Apply?` })
+    return say($, '')
+  }
+  const key = `profiles:${p.files.local}`
+  const prev = (await readProfiles($, p))[id] ?? null
+  const now = await $.clock.now()
+  const record = (added: Applied): SnapshotApplied => ({
+    allow: [...(prev?.allow ?? []), ...added.allow],
+    ask: [...(prev?.ask ?? []), ...added.ask],
+    deny: [...(prev?.deny ?? []), ...added.deny],
+    at: now,
+  })
+  const fileNow = await readJsonFile($, p.files.local)
+  if (!fileNow.isBroken && countRules(applyPatch(fileNow.json, patch).added) === 0) {
+    // Every rule is already in place (yours, or another profile's): it is on, and owns nothing to remove later.
+    await applyDeltasNow($, [{ kind: 'profile', key, id, before: prev, after: record(noRules()) }])
+    await refresh($, true)
+    return say($, `${profile.name} is on. All its rules were already in place.`)
+  }
+  const { message } = await editFile($, p.files.local, `Applied ${profile.name} to this project`, json => {
+    const { next, added } = applyPatch(json, patch)
+    if (countRules(added) === 0) return null
+    return { next, op: { kind: 'add-rules', rules: added }, store: [{ kind: 'profile', key, id, before: prev, after: record(added) }] }
+  })
+  await refresh($, true)
+  await say($, message)
+}
+
+/**
+ * Turn a profile off: remove the rules it added, except rules another active
+ * profile stands for. Those stay, and that profile takes them over, so turning
+ * it off later removes them.
+ */
+async function removeProfile($: $T, id: string, isConfirmed: boolean): Promise<void> {
+  if (!isConfirmed) await begin($)
+  const p = await resolvePaths($)
+  const key = `profiles:${p.files.local}`
+  const profiles = await readProfiles($, p)
+  const applied = profiles[id]
+  const profile = PROFILES.find(x => x.id === id)
+  if (!applied || !profile) return say($, 'That preset is not on.')
+  const others = Object.entries(profiles).filter(([o]) => o !== id)
+  const removing = noRules()
+  const handover = new Map<string, Applied>()
+  for (const list of LISTS) {
+    for (const rule of applied[list]) {
+      const heir = others.find(([o, a]) => profileRules(o, a)[list].includes(rule))
+      if (!heir) {
+        removing[list].push(rule)
+        continue
+      }
+      const got = handover.get(heir[0]) ?? noRules()
+      got[list].push(rule)
+      handover.set(heir[0], got)
+    }
+  }
+  const deltas: StoreDelta[] = [{ kind: 'profile', key, id, before: applied, after: null }]
+  for (const [o, got] of handover) {
+    const a = profiles[o]!
+    deltas.push({ kind: 'profile', key, id: o, before: a, after: { ...a, allow: [...a.allow, ...got.allow], ask: [...a.ask, ...got.ask], deny: [...a.deny, ...got.deny] } })
+  }
+  const loosening = [...removing.deny.map(r => `deny ${r}`), ...removing.ask.map(r => `ask ${r}`)]
+  if (loosening.length > 0 && !isConfirmed) {
+    await setPending($, { kind: 'unprofile', arg: id, text: `Turn ${profile.name} off? Claude will stop asking or being blocked for ${loosening.length} rule(s): ${loosening.slice(0, 5).join(', ')}${loosening.length > 5 ? '…' : ''}.` })
+    return say($, '')
+  }
+  const kept = [...handover.keys()].map(o => PROFILES.find(x => x.id === o)?.name ?? o)
+  const keptNote = kept.length ? ` Rules ${kept.join(' and ')} also needs stay in place.` : ''
+  const fileNow = await readJsonFile($, p.files.local)
+  const present = (json: Record<string, unknown>): Applied => {
+    const perms = (json.permissions ?? {}) as Record<string, unknown>
+    const out = noRules()
+    for (const list of LISTS) {
+      const cur = Array.isArray(perms[list]) ? (perms[list] as unknown[]) : []
+      out[list] = removing[list].filter(r => cur.includes(r))
+    }
+    return out
+  }
+  if (fileNow.isBroken || countRules(present(fileNow.json)) === 0) {
+    await applyDeltasNow($, deltas)
+    await refresh($, true)
+    return say($, `Turned ${profile.name} off.${keptNote}`)
+  }
+  const { message } = await editFile($, p.files.local, `Turned ${profile.name} off`, json => {
+    const gone = present(json)
+    if (countRules(gone) === 0) return null
+    return { next: revertPatch(json, gone), op: { kind: 'remove-rules', rules: gone }, store: deltas }
+  })
+  await refresh($, true)
+  await say($, `${message}${keptNote}`)
+}
+
+async function allowSuggestion($: $T, prefix: string, pending: Pending | null): Promise<void> {
+  if (!pending) await begin($)
+  const snap = await read($, snapAtom)
+  const s = snap?.suggestions.find(x => x.prefix === prefix)
+  const rules = pending?.rules ?? s?.rules
+  if (!rules || rules.length === 0) return say($, 'That suggestion is gone.')
+  // Re-check at the last moment: a suggestion must never be a risky rule, whatever the store says.
+  if (rules.some(r => classifyRule(r).risk === 'risky' || classifyRule(r).risk === 'never')) return say($, 'Refused: that rule would let through risky commands.')
+  if (!pending) {
+    await setPending($, {
+      kind: 'allow',
+      arg: prefix,
+      rules,
+      text: `Allow ${rules.join(' and ')} in this project? Claude will run it without asking${s?.risk === 'runs-code' ? ", and it runs your project's code, which Claude may have edited" : ''}.`,
+    })
+    return say($, '')
+  }
+  const p = await resolvePaths($)
+  const { message } = await editFile($, p.files.local, `Allowed ${prefix} in this project`, json => {
+    const { next, added } = applyPatch(json, { allow: rules })
+    return countRules(added) === 0 ? null : { next, op: { kind: 'add-rules', rules: added } }
+  })
+  await refresh($, true)
+  await say($, message)
+}
+
+// ---------------------------------------------------------------------------
+// Phone: Remote Control without typing commands
+// ---------------------------------------------------------------------------
+
+const PHONE_LABEL: Record<PhoneKey, string> = {
+  remoteControlAtStartup: 'Connect every new terminal session to my phone',
+  inputNeededNotifEnabled: 'Push to my phone when Claude needs an answer',
+}
+
+/**
+ * Turn one of the two Remote Control switches on or off in your user settings.
+ * Turning auto-connect on opens your sessions to your phone, so it asks first;
+ * everything else here is one press.
+ */
+async function setPhoneKey($: $T, key: PhoneKey, value: boolean, isConfirmed: boolean): Promise<void> {
+  if (!isConfirmed) await begin($)
+  const p = await resolvePaths($)
+  if (key === 'remoteControlAtStartup' && value && !isConfirmed) {
+    await setPending($, {
+      kind: 'phone-auto',
+      arg: key,
+      text: `Connect every new terminal session to your phone? Sets remoteControlAtStartup to true in ${p.files.user}, so sessions you start in a terminal can be seen and steered from the Claude app on any device signed in to your account.`,
+    })
+    return say($, '')
+  }
+  const { message } = await editFile($, p.files.user, `${PHONE_LABEL[key]}: ${value ? 'on' : 'off'}`, json => {
+    const before = typeof json[key] === 'boolean' ? (json[key] as boolean) : null
+    if (before === value) return null
+    return { next: setKey(json, key, value), op: { kind: 'set-key', key, before, after: value } }
+  })
+  await refresh($, true)
+  await say($, message)
+}
+
+/**
+ * Start Remote Control for this session: the same as typing /remote-control.
+ * The command is fixed here, never taken from the store or a pending value.
+ */
+async function connectPhone($: $T, isConfirmed: boolean): Promise<void> {
+  if (!isConfirmed) {
+    await begin($)
+    await setPending($, {
+      kind: 'phone-connect',
+      arg: 'remote-control',
+      text: 'Connect this session to your phone? It runs /remote-control for you, so this session can be seen and steered from the Claude app on any device signed in to your account.',
+    })
+    return say($, '')
+  }
+  await say($, 'Starting Remote Control… the link and QR code appear in the conversation.')
+  try {
+    await $.command.run({ command: 'remote-control' })
+    await say($, 'Remote Control started. Open the Claude app on your phone to see this session.')
+  } catch (error) {
+    await say($, `Couldn't start Remote Control from here: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/** Open the board from a button. Where no pane can be drawn, show the lint summary instead. */
+async function openBoard($: $T): Promise<void> {
+  await refresh($, true)
+  const opened = await $.ui.open({ id: PANE, title: 'Loop Pedal', focus: true })
+  if (!opened.isPlaced) {
+    const snap = await read($, snapAtom)
+    $.ui.toast(snap ? lintText(snap).split('\n')[0] : 'Breadboard: no snapshot yet.')
+  }
+}
+
+async function pressUndo($: $T): Promise<void> {
+  await begin($)
+  const message = await undoLast($, null)
+  await refresh($, true)
+  if (message) await say($, message)
+}
+
+async function confirmPending($: $T): Promise<void> {
+  const pending = await read($, confirmAtom)
+  await setPending($, null)
+  if (!pending) return
+  if (pending.kind === 'park') return parkHook($, pending.arg, true)
+  if (pending.kind === 'restore') return unparkHook($, pending.arg, true)
+  if (pending.kind === 'profile') return applyProfile($, pending.arg, pending)
+  if (pending.kind === 'unprofile') return removeProfile($, pending.arg, true)
+  if (pending.kind === 'allow') return allowSuggestion($, pending.arg, pending)
+  if (pending.kind === 'phone-auto') return setPhoneKey($, 'remoteControlAtStartup', true, true)
+  if (pending.kind === 'phone-connect') return connectPhone($, true)
+  if (pending.kind === 'loop-play') return playSavedLoop($, pending.arg, pending)
+  if (pending.kind === 'undo') {
+    // Confirms only the entry that was shown; if the undo list moved on, it asks again.
+    const message = await undoLast($, Number(pending.arg))
+    if (message) await say($, message)
+    await refresh($, true)
+  }
+}
+
+async function cancelPending($: $T): Promise<void> {
+  await setPending($, null)
+  await say($, 'Cancelled. Nothing changed.')
+}
+
+// ---------------------------------------------------------------------------
+// Loop actions: record, keep pedals, save, play, stop
+// ---------------------------------------------------------------------------
+
+/** The kinds of pedal the Add field can make, in the person's words. */
+const ADD_KINDS: readonly { value: string; label: string; kind: 'run' | 'remind'; beat: SnapshotPedal['beat']; placeholder: string }[] = [
+  { value: 'run:after-edit', label: 'After Claude edits a file: run a command', kind: 'run', beat: 'after-edit', placeholder: 'e.g. npm run lint' },
+  { value: 'run:finish', label: 'When Claude finishes: run a command', kind: 'run', beat: 'finish', placeholder: 'e.g. npm test' },
+  { value: 'run:start', label: 'When a session starts: run a command', kind: 'run', beat: 'start', placeholder: 'e.g. git status' },
+  { value: 'remind:prompt', label: 'When you send a message: remind Claude', kind: 'remind', beat: 'prompt', placeholder: 'e.g. Use pnpm, not npm' },
+  { value: 'remind:start', label: 'When a session starts: remind Claude', kind: 'remind', beat: 'start', placeholder: 'e.g. Tests live in tests/' },
+]
+
+const MAX_STEPS = 300
+
+async function startRecording($: $T): Promise<void> {
+  await begin($)
+  await update($, draftAtom, () => null)
+  await update($, recordingAtom, () => ({ on: true, turn: 1, steps: [] }))
+  await say($, 'Recording. Work with Claude as usual, then press Stop recording.')
+}
+
+async function stopRecording($: $T): Promise<void> {
+  await begin($)
+  const rec = await read($, recordingAtom)
+  await update($, recordingAtom, () => ({ on: false, turn: 0, steps: [] }))
+  const { suggestions: found, skipped } = suggestPedals(rec.steps.map(({ id: _id, ...step }) => step))
+  // Every suggestion starts un-kept: a recorded command becomes a pedal only if you keep it.
+  await update($, draftAtom, () => ({ pedals: found.map(s => ({ pedal: s.pedal, reason: s.reason, keep: false })), skipped: skipped.length, add: 'run:after-edit' }))
+  await say($, found.length ? `Found ${plural(found.length, 'pedal')} you could keep. Nothing is saved until you name the loop.` : 'Nothing to suggest from that recording. You can still add pedals by hand.')
+}
+
+async function newDraft($: $T): Promise<void> {
+  await begin($)
+  await update($, draftAtom, () => ({ pedals: [], skipped: 0, add: 'run:after-edit' }))
+}
+
+async function discardDraft($: $T): Promise<void> {
+  await begin($)
+  await update($, draftAtom, () => null)
+  await say($, 'Draft discarded. Nothing was saved.')
+}
+
+async function toggleKeep($: $T, index: number): Promise<void> {
+  await begin($)
+  await update($, draftAtom, d => (d ? { ...d, pedals: d.pedals.map((x, i) => (i === index ? { ...x, keep: !x.keep } : x)) } : d))
+}
+
+async function setDraftKind($: $T, value: string): Promise<void> {
+  if (!ADD_KINDS.some(k => k.value === value)) return
+  await update($, draftAtom, d => (d ? { ...d, add: value } : d))
+}
+
+async function addDraftPedal($: $T, text: string): Promise<void> {
+  await begin($)
+  const draft = await read($, draftAtom)
+  const kind = ADD_KINDS.find(k => k.value === draft?.add) ?? ADD_KINDS[0]!
+  if (!draft) return
+  const raw = kind.kind === 'run' ? { kind: 'run', beat: kind.beat, command: text } : { kind: 'remind', beat: kind.beat, note: text }
+  const checked = checkPedal(raw)
+  if ('reason' in checked) return say($, `Can't add that pedal: ${checked.reason}`)
+  await update($, draftAtom, d => (d ? { ...d, pedals: [...d.pedals, { pedal: checked.pedal, reason: 'added by you', keep: true }] } : d))
+  await say($, '')
+  // Keep the cursor in the Add field, so the next pedal can be typed straight away.
+  await $.ui.focus({ requestId: PANE, key: 'draft-add' }).catch(() => undefined)
+}
+
+async function saveDraft($: $T, rawName: string): Promise<void> {
+  await begin($)
+  const draft = await read($, draftAtom)
+  if (!draft) return
+  const name = checkName(rawName)
+  if (!name) return say($, 'Give the loop a name: letters, digits and spaces, up to 40 characters.')
+  const pedals = draft.pedals.filter(x => x.keep).map(x => x.pedal)
+  if (pedals.length === 0) return say($, 'Keep at least one pedal first.')
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 28) || 'loop'
+  const id = `${slug}-${(await $.clock.now()).toString(36).slice(-6)}`
+  const parsed = parseLoop({ id, name, pedals })
+  if (!parsed || parsed.loop.pedals.length === 0) return say($, `Couldn't save that loop: ${parsed?.dropped.join('; ') || 'its pedals did not pass the checks'}.`)
+  const all = { ...(((await $.store.get(LOOPS_KEY)) as Record<string, unknown> | undefined) ?? {}) }
+  all[id] = parsed.loop
+  await $.store.set(LOOPS_KEY, all)
+  await update($, draftAtom, () => null)
+  await refresh($, true)
+  await say($, `Saved "${name}" with ${plural(parsed.loop.pedals.length, 'pedal')}. Press Play to put it in this project.`)
+}
+
+async function deleteLoop($: $T, id: string): Promise<void> {
+  await begin($)
+  const p = await resolvePaths($)
+  if ((await readPlayingRaw($, p))[id]) return say($, 'Stop that loop first.')
+  const all = { ...(((await $.store.get(LOOPS_KEY)) as Record<string, unknown> | undefined) ?? {}) }
+  delete all[id]
+  await $.store.set(LOOPS_KEY, all)
+  await refresh($, true)
+  await say($, 'Loop deleted. Nothing in your settings changed.')
+}
+
+const hookWords = (h: { event: string; matcher: string; handler: { command: string } }): string => `${h.event}${h.matcher ? ` [${h.matcher}]` : ''} → ${h.handler.command}`
+
+/**
+ * Play a saved loop: write its pedals into this project's private settings
+ * file. Pedals are scripts that run with your permissions, so this always
+ * asks first, naming every command in full; the confirm plays exactly what
+ * it showed, and refuses if the loop changed in between.
+ */
+async function playSavedLoop($: $T, id: string, pending: Pending | null): Promise<void> {
+  if (!pending) await begin($)
+  const p = await resolvePaths($)
+  const raw = (((await $.store.get(LOOPS_KEY)) as Record<string, unknown> | undefined) ?? {})[id]
+  const checked = loopHooks(raw)
+  const name = parseLoop(raw)?.loop.name ?? id
+  if (!checked || checked.hooks.length === 0) return say($, 'That loop has no pedals Loop Pedal can play.')
+  const shown = checked.hooks.map(hookWords)
+  if (!pending) {
+    const left = checked.dropped.length ? ` Left out: ${checked.dropped.join('; ')}.` : ''
+    await setPending($, {
+      kind: 'loop-play',
+      arg: id,
+      rules: shown,
+      text: `Play "${name}" in this project? It writes ${plural(shown.length, 'pedal')} into ${p.files.local}. Each is a script that runs with your permissions: ${shown.join('; ')}.${left}`,
+    })
+    return say($, '')
+  }
+  if (JSON.stringify(shown) !== JSON.stringify(pending.rules ?? [])) return say($, 'That loop changed since you were shown it. Press Play again to see it as it is now.')
+  const key = playingKey(p)
+  if ((await readPlayingRaw($, p))[id]) return say($, `"${name}" is already playing here.`)
+  const now = await $.clock.now()
+  const fileNow = await readJsonFile($, p.files.local)
+  const trial = fileNow.isBroken ? null : playLoop(fileNow.json, raw, now)
+  if (trial && trial.added.length === 0) {
+    // Every pedal is already in the file: it plays, and owns nothing to remove later.
+    await applyDeltasNow($, [{ kind: 'playing', key, id, before: null, after: trial.record }])
+    await refresh($, true)
+    return say($, `"${name}" is playing. All its pedals were already in place.`)
+  }
+  const { message } = await editFile($, p.files.local, `Played loop "${name}"`, json => {
+    const r = playLoop(json, raw, now)
+    if (!r || r.added.length === 0) return null
+    return { next: r.next, op: { kind: 'add-hooks', hooks: r.added }, store: [{ kind: 'playing', key, id, before: null, after: r.record }] }
+  })
+  await refresh($, true)
+  await say($, message)
+}
+
+/**
+ * Stop a playing loop: take out the pedals it wrote, except ones another
+ * playing loop also stands for. Those stay, and that loop takes them over.
+ */
+async function stopPlayingLoop($: $T, id: string): Promise<void> {
+  await begin($)
+  const p = await resolvePaths($)
+  const key = playingKey(p)
+  const all = await readPlayingRaw($, p)
+  const record = sanitisePlayRecord(all[id])
+  if (!record) return say($, 'That loop is not playing here.')
+  const others = Object.fromEntries(Object.entries(all).filter(([k]) => k !== id))
+  const plan = (json: Record<string, unknown>) => {
+    const r = stopLoop(json, record, others)
+    if (!r) return null
+    const deltas: StoreDelta[] = [{ kind: 'playing', key, id, before: record, after: null }]
+    for (const k of r.kept) {
+      if (!k.handTo) continue
+      const other = sanitisePlayRecord(others[k.handTo])
+      const pedal = pedalOfHook(k.hook)
+      if (!other || !pedal) continue
+      const after = { ...other, added: [...other.added, pedal] }
+      deltas.push({ kind: 'playing', key, id: k.handTo, before: other, after })
+      others[k.handTo] = after
+    }
+    return { r, deltas }
+  }
+  const fileNow = await readJsonFile($, p.files.local)
+  const trial = fileNow.isBroken ? null : plan(fileNow.json)
+  if (!trial) return say($, `${p.files.local} can't be read safely right now, so nothing changed.`)
+  if (trial.r.removed.length === 0) {
+    await applyDeltasNow($, trial.deltas)
+    await refresh($, true)
+    return say($, `Stopped "${record.name}". It had nothing of its own to take out of the file.`)
+  }
+  const { message } = await editFile($, p.files.local, `Stopped loop "${record.name}"`, json => {
+    const again = plan(json)
+    if (!again || again.r.removed.length === 0) return null
+    return { next: again.r.next, op: { kind: 'remove-hooks', hooks: again.r.removed }, store: again.deltas }
+  })
+  await refresh($, true)
+  await say($, message)
+}
+
+/** While recording, note each tool call Claude makes. Session state only; never written to a file. */
+async function recordStep($: $T, step: Recording['steps'][number]): Promise<void> {
+  try {
+    await update($, recordingAtom, r => (r.on && r.steps.length < MAX_STEPS ? { ...r, steps: [...r.steps, { ...step, turn: r.turn }] } : r))
+  } catch {
+    // best effort
+  }
+}
+
+async function recordStepOutcome($: $T, id: string, outcome: 'ran' | 'refused'): Promise<void> {
+  try {
+    await update($, recordingAtom, r => (r.on ? { ...r, steps: r.steps.map(s => (s.id === id ? { ...s, outcome } : s)) } : r))
+  } catch {
+    // best effort
+  }
+}
+
+async function askMechanic($: $T, question: string): Promise<string> {
+  const q = question.trim()
+  if (!q) return ''
+  await update($, mechanicAtom, () => ({ status: 'thinking', question: q, answer: '' }))
+  await refresh($)
+  const snap = await read($, snapAtom)
+  const acts = await read($, activityAtom)
+  const brief = snap ? briefing(snap.layers as Layer[], snap.findings, acts) : '(no snapshot)'
+  try {
+    const result = await $.model.complete({
+      model: 'haiku',
+      system: MECHANIC_SYSTEM,
+      prompt: `<briefing>\n${brief}\n</briefing>\n\nThe person asks: ${redact(q)}`,
+      maxTokens: 900,
+    })
+    const answer = result.isAnswered ? result.text : `The helper couldn't answer (${result.reason}).`
+    await update($, mechanicAtom, () => ({ status: result.isAnswered ? 'done' : 'error', question: q, answer }))
+    return answer
+  } catch (error) {
+    const answer = `The helper couldn't reach a model: ${error instanceof Error ? error.message : String(error)}`
+    await update($, mechanicAtom, () => ({ status: 'error', question: q, answer }))
+    return answer
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Activity: watch decisions, never change them
+// ---------------------------------------------------------------------------
+
+/** Move the live beat. Best effort: drawing must never get in the way of a tool call. */
+async function setLive($: $T, fn: (live: Live) => Live): Promise<void> {
+  try {
+    await update($, liveAtom, fn)
+  } catch {
+    // the loop view is a picture; a missed beat is fine
+  }
+}
+
+async function recordDecision($: $T, row: ActivityRow): Promise<void> {
+  await update($, activityAtom, list => [...list, row].slice(-ACTIVITY_MAX))
+}
+
+async function recordOutcome($: $T, id: string, outcome: 'ran' | 'refused'): Promise<void> {
+  const list = await read($, activityAtom)
+  const row = list.find(r => r.id === id && r.decision === 'ask' && !r.outcome)
+  if (!row) return
+  const done = { ...row, outcome }
+  await update($, activityAtom, rows => rows.map(r => (r.id === id ? done : r)))
+  const p = await resolvePaths($)
+  const key = `friction:${p.projectRoot}`
+  const counts = ((await $.store.get(key)) as Record<string, FrictionCount> | undefined) ?? {}
+  await $.store.set(key, countFriction(counts, done))
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+//
+// How the board talks:
+// - Every tab opens with one line saying what it is for.
+// - Plain names first, with the real term once in brackets ("Blocked (deny)"),
+//   because that is the word you will meet in the files.
+// - Any plain label sits next to the exact rule or command it stands for.
+// - Colours are Claude Code's own theme keys (claude, success, warning,
+//   error, suggestion), so the board looks like part of the app in the
+//   terminal and in the Desktop app.
+// - One column throughout, so it reads in a 38-column side panel.
+
+function cut(text: string, width: number): string {
+  return text.length > width ? `${text.slice(0, Math.max(8, width - 1))}…` : text
+}
+
+/** The two places on the top bar, plus Ask. Breadboard's own tabs show only inside it. */
+const TOP_TABS: readonly [string, BoardTab, string][] = [
+  ['tab-loop', 'loop', 'Loop'],
+  ['tab-breadboard', 'home', 'Breadboard'],
+  ['tab-mechanic', 'mechanic', 'Ask'],
+]
+const BOARD_TABS: readonly BoardTab[] = ['home', 'board', 'lint', 'activity', 'profiles']
+
+const TAB_LABEL: Record<BoardTab, string> = {
+  loop: 'Loop',
+  home: 'Overview',
+  board: 'Settings',
+  lint: 'To check',
+  activity: 'History',
+  profiles: 'Presets',
+  mechanic: 'Ask',
+}
+
+const TAB_LEAD: Record<BoardTab, string> = {
+  loop: 'The loop Claude runs every time you send a message, with the pedals (scripts) set to run on each beat. Change the pedals in Breadboard.',
+  home: 'What your setup lets Claude do, how one action gets decided, and where to go next.',
+  board: 'Every settings file Claude Code reads for this project, highest first, with each rule sorted by what it does.',
+  lint: 'Settings that look risky, contradict each other or are broken. Each one says why it matters, and some have a one-press fix.',
+  activity: 'Each time Claude tried to use a tool in this session: what happened, and the rule or script that decided it.',
+  profiles: "Ready-made sets of rules for this project. Turning one off takes out only what it added.",
+  mechanic: "Ask a question about your setup. The helper reads this board and the history, with secrets hidden, and can't change anything.",
+}
+
+// Severity words for the To check tab.
+const SEV_WORD = { high: 'Risky', warn: 'Worth a look', info: 'For your information' } as const
+const SEV_COLOR = { high: 'error', warn: 'warning', info: 'suggestion' } as const
+const SEV_MARK = { high: '■', warn: '▲', info: '●' } as const
+
+type ListName = 'allow' | 'ask' | 'deny'
+const LIST_WORD: Record<ListName, string> = { allow: 'Runs without asking', ask: 'Asks you first', deny: 'Blocked' }
+const LIST_COLOR: Record<ListName, string> = { allow: 'success', ask: 'warning', deny: 'error' }
+const LIST_MARK: Record<ListName, string> = { allow: '✓', ask: '?', deny: '✕' }
+const OUTCOME_WORD: Record<ListName, string> = { allow: 'Ran', ask: 'Asked you', deny: 'Blocked' }
+
+/** What an allow rule lets through, said as a warning. */
+const ALLOW_TAG: Record<string, string> = {
+  'runs-code': 'runs project code',
+  risky: 'risky',
+  never: 'lets almost anything run',
+}
+
+/** Hook events in plain words; anything else shows its own name. */
+const EVENT_WORD: Record<string, string> = {
+  PreToolUse: 'Before a tool runs',
+  PostToolUse: 'After a tool runs',
+  PostToolUseFailure: 'After a tool fails',
+  UserPromptSubmit: 'When you send a message',
+  SessionStart: 'When a session starts',
+  SessionEnd: 'When a session ends',
+  Stop: 'When Claude finishes a turn',
+  SubagentStop: 'When a helper agent finishes',
+  Notification: 'When Claude sends a notification',
+  PreCompact: 'Before the conversation is shortened',
+  PermissionRequest: 'When Claude asks for permission',
+}
+
+/** Situations, in the person's words, and the preset each one points to. */
+const PRESET_GUIDE: Record<string, { when: string; how: string; why: string }> = {
+  careful: {
+    when: 'the code is unfamiliar, or secrets and live systems are close by',
+    how: 'more often',
+    why: 'Anything risky asks first, and secret files are blocked.',
+  },
+  away: {
+    when: "you're stepping away and want Claude to keep working safely",
+    how: 'more often',
+    why: 'Risky actions wait for you, or for your phone if Remote Control is on.',
+  },
+  sprint: {
+    when: "you're at the keyboard and keep approving the same safe commands",
+    how: 'less often',
+    why: 'It allows only commands you already approved 3 or more times.',
+  },
+}
+
+const sentence = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}.`
+
+const GOALS: readonly [string, BoardTab, string][] = [
+  ['Claude keeps getting stopped and you want to know why', 'mechanic', 'Ask why'],
+  ['Look for risky or broken settings', 'lint', 'To check'],
+  ['Stop approving the same command over and over', 'activity', 'History'],
+  ["Step away and keep Claude safe while you're gone", 'profiles', 'Presets'],
+  ['See or change every setting', 'board', 'Settings'],
+]
+
+const WORDS: readonly [string, string][] = [
+  ['Tool', 'An action Claude can take: run a command (Bash), edit a file (Edit), read one (Read), fetch a web page (WebFetch).'],
+  ['Rule (permission rule)', 'A pattern such as Bash(npm test *) that matches what Claude tries. Each rule is in one list: allowed, ask first, or blocked.'],
+  ['Script on an event (hook)', 'A command your settings run at a set moment, such as before every tool. One that runs before a tool can stop it.'],
+  ['Settings file', 'A JSON file Claude Code reads. Several apply at once; see "Which file wins" above.'],
+  ['Mode (permission mode)', 'What happens when no rule matches. Manual asks you; other modes ask less.'],
+  ['Preset', 'A named set of rules Breadboard adds for you, and can take back out.'],
+  ['Switch off', 'Breadboard takes a script out of your settings and keeps a copy, so you can switch it back on.'],
+]
+
+const plainName = (src: Source): string => SOURCE_LABEL[src].split(' (')[0]!
+const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`
+const goTo = async ($: $T, tab: BoardTab): Promise<void> => {
+  await update($, tabAtom, () => tab)
+}
+
+function TabBar(els: Els, $: $T, tab: BoardTab, snap: Snapshot | null, acts: ActivityRow[]) {
+  const { Box, Button } = els
+  const toCheck = snap?.findings.filter(f => f.severity !== 'info').length ?? 0
+  const inBoard = BOARD_TABS.includes(tab)
+  const count: Partial<Record<BoardTab, number>> = { lint: toCheck, activity: acts.length }
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        {TOP_TABS.map(([key, id, label], i) => {
+          const isOn = id === 'home' ? inBoard : tab === id
+          const text = `${label}${id === 'home' && toCheck ? ` (${toCheck})` : ''}`
+          return <Button key={key} label={isOn ? `▸ ${text}` : text} hotkey={String(i + 1)} dimColor={!isOn} onPress={() => goTo($, id)} />
+        })}
+      </Box>
+      {inBoard ? (
+        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+          {BOARD_TABS.map((id, i) => {
+            const n = count[id]
+            const label = `${TAB_LABEL[id]}${n ? ` (${n})` : ''}`
+            return <Button key={`tab-${id}`} label={tab === id ? `• ${label}` : label} hotkey={String(i + 4)} dimColor={tab !== id} onPress={() => goTo($, id)} />
+          })}
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
+
+function SectionTitle(els: Els, key: string, text: string) {
+  const { Text } = els
+  return <Text key={key} bold color="claude">{text}</Text>
+}
+
+// --- Loop -----------------------------------------------------------------------
+
+type LoopBeat = 'start' | 'prompt' | 'before' | 'tool' | 'after' | 'finish' | 'other'
+
+/** Where a settings hook sits in the loop. */
+const BEAT_OF_EVENT: Record<string, LoopBeat> = {
+  SessionStart: 'start',
+  UserPromptSubmit: 'prompt',
+  PreToolUse: 'before',
+  PermissionRequest: 'before',
+  PostToolUse: 'after',
+  PostToolUseFailure: 'after',
+  Stop: 'finish',
+}
+
+const PHASE_BEAT: Record<Live['phase'], LoopBeat | null> = { idle: null, prompt: 'prompt', before: 'before', tool: 'tool', after: 'after', finish: 'finish' }
+
+function liveLine(live: Live): string {
+  const what = `${live.tool} ${live.subject}`.trim()
+  const so = `${plural(live.laps, 'tool')} so far this turn`
+  if (live.phase === 'prompt') return 'Claude is working on your message.'
+  if (live.phase === 'before') return `Checking ${what} · ${so}`
+  if (live.phase === 'tool') return `Running ${what} · ${so}`
+  if (live.phase === 'after') return `${what} finished · ${so}`
+  if (live.phase === 'finish') return `Claude finished after ${plural(live.laps, 'tool')}. Waiting for you.`
+  return 'Waiting for your next message.'
+}
+
+/** Which playing loop (if any) a hook in this project's private file belongs to. */
+function loopOf(hk: HookItem, playing: Record<string, SnapshotPlaying>): { pedal: Pedal; name: string } | null {
+  if (hk.source !== 'local') return null
+  const pedal = pedalOfHook({ event: hk.event, matcher: hk.matcher, handler: hk.handler })
+  if (!pedal) return null
+  const key = JSON.stringify(toHook(pedal))
+  for (const rec of Object.values(playing)) {
+    if (rec.pedals.some(x => { const c = checkPedal(x); return 'pedal' in c && JSON.stringify(toHook(c.pedal)) === key })) return { pedal, name: rec.name }
+  }
+  return null
+}
+
+function PedalRows(els: Els, beat: string, pedals: HookItem[], width: number, playing: Record<string, SnapshotPlaying> = {}) {
+  const { Box, Text } = els
+  if (pedals.length === 0) return [<Text key={`${beat}-none`} dimColor>{'    no pedals'}</Text>]
+  return pedals.map(hk => {
+    const mine = loopOf(hk, playing)
+    const what = mine ? (mine.pedal.kind === 'run' ? `run ${mine.pedal.command}` : `remind Claude "${mine.pedal.note}"`) : describeItem(hk).split('→ ').slice(1).join('→ ')
+    const where = mine ? `loop "${mine.name}"` : `${hk.matcher && hk.matcher !== '*' && BEAT_OF_EVENT[hk.event] !== 'finish' ? `for ${hk.matcher} · ` : ''}${plainName(hk.source)}`
+    return (
+      <Box key={`${beat}-${hk.id}`} flexDirection="column" paddingLeft={4}>
+        <Text color={mine ? 'claude' : undefined}>{cut(`↯ ${what}`, Math.max(40, width * 2))}</Text>
+        <Text dimColor>{cut(`  ${where}`, Math.max(40, width * 2))}</Text>
+      </Box>
+    )
+  })
+}
+
+function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live, pedals: HookItem[], width: number, note?: string, playing: Record<string, SnapshotPlaying> = {}) {
+  const { Box, Text } = els
+  const isNow = PHASE_BEAT[live.phase] === beat
+  return (
+    <Box key={`beat-${beat}`} flexDirection="column">
+      <Box flexDirection="row" columnGap={1}>
+        <Text color={isNow ? 'claude' : undefined} bold>{`${isNow ? '●' : '○'} ${n}`}</Text>
+        <Text bold color={isNow ? 'claude' : undefined}>{label}</Text>
+        {isNow ? <Text color="claude">◀ now</Text> : null}
+      </Box>
+      {note ? <Text dimColor>{`    ${note}`}</Text> : null}
+      {beat === 'tool' ? null : PedalRows(els, beat, pedals, width, playing)}
+    </Box>
+  )
+}
+
+function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, draft: Draft | null, width: number) {
+  const { Box, Text, Button } = els
+  const hooks = itemsOf(snap).filter((i): i is HookItem => i.kind === 'hook')
+  const on = (beat: LoopBeat) => hooks.filter(hk => (BEAT_OF_EVENT[hk.event] ?? 'other') === beat)
+  const other = on('other')
+  const arrow = (key: string) => <Text key={key} dimColor>{'  ↓'}</Text>
+  const lastTool = live.tool ? `Last: ${cut(`${live.tool} ${live.subject}`.trim(), Math.max(16, width - 14))}` : 'Read, edit, run a command, search…'
+  // The drawn loop, on the surfaces that draw an Svg; the rows below stay for the details.
+  const Svg = 'Svg' in els ? els.Svg : null
+  let picture = null
+  if (Svg) {
+    const beats: PictureBeat[] = ['start', 'prompt', 'before', 'after', 'finish']
+    const pic: LoopPicture = { now: PHASE_BEAT[live.phase] as PictureBeat | null, counts: {}, looped: {}, laps: live.laps }
+    for (const b of beats) {
+      const hs = on(b)
+      pic.counts[b] = hs.length
+      pic.looped[b] = hs.some(hk => loopOf(hk, snap.playing) !== null)
+    }
+    picture = (
+      <Box key="loop-picture" flexDirection="column" marginTop={1}>
+        <Svg key="loop-svg" source={loopSvg(pic)} alt={loopAlt(pic, liveLine(live))} />
+      </Box>
+    )
+  }
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap" marginTop={1}>
+        <Text color={live.phase === 'idle' || live.phase === 'finish' ? undefined : 'claude'} bold>{live.phase === 'idle' || live.phase === 'finish' ? '○' : '●'}</Text>
+        <Text>{liveLine(live)}</Text>
+      </Box>
+      {picture}
+      <Box flexDirection="column" marginTop={1}>
+        {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing), arrow('a0')] : null}
+        {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing)}
+        {arrow('a1')}
+        <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
+          <Text dimColor>Repeats for each tool Claude uses</Text>
+          {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing)}
+          {arrow('a2')}
+          {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width - 4, lastTool)}
+          {arrow('a3')}
+          {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing)}
+          <Text dimColor>{'  ↺ back to 2 for the next tool'}</Text>
+        </Box>
+        {arrow('a4')}
+        {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing)}
+      </Box>
+      {other.length ? (
+        <Box flexDirection="column" marginTop={1}>
+          {SectionTitle(els, 'other-title', 'Other moments')}
+          {other.map(hk => (
+            <Box key={`other-${hk.id}`} flexDirection="column">
+              <Text>{`  ${EVENT_WORD[hk.event] ?? hk.event} (${hk.event})`}</Text>
+              {PedalRows(els, `other-${hk.event}`, [hk], width)}
+            </Box>
+          ))}
+        </Box>
+      ) : null}
+      {LoopsSection(els, $, snap, width)}
+      {RecordSection(els, $, rec, draft, width)}
+      <Box flexDirection="column" marginTop={1}>
+        <Text dimColor>{`${plural(hooks.length, 'pedal')} set across your settings files. Pedals are scripts (hooks) set to run on a beat; Loop Pedal shows where they're set, it can't see each one fire.`}</Text>
+        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+          <Button key="go-wiring" label="See the wiring in Breadboard" onPress={() => goTo($, 'board')} />
+        </Box>
+      </Box>
+    </Box>
+  )
+}
+
+function LoopsSection(els: Els, $: $T, snap: Snapshot, width: number) {
+  const { Box, Text, Button } = els
+  return (
+    <Box key="loops" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'loops-title', 'Your loops')}
+      {snap.loops.length === 0 ? <Text dimColor>No loops yet. Record one below, or build one by hand.</Text> : null}
+      {snap.loops.map(loop => {
+        const on = snap.playing[loop.id]
+        return (
+          <Box key={`loop-${loop.id}`} flexDirection="column" borderStyle="round" borderColor={on ? 'success' : 'subtle'} paddingX={1} marginTop={1}>
+            <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+              <Text bold color="claude">{loop.name}</Text>
+              {on ? <Text color="success">▶ playing here</Text> : <Text dimColor>stopped</Text>}
+              {on && on.missing ? <Text color="warning">{`${plural(on.missing, 'pedal')} gone from the file`}</Text> : null}
+            </Box>
+            {loop.pedals.map((pd, i) => (
+              <Text key={`loop-${loop.id}-p${i}`}>{cut(`  ↯ ${pedalText(pd as Pedal)}`, Math.max(40, width * 2))}</Text>
+            ))}
+            {loop.dropped.map((why, i) => (
+              <Text key={`loop-${loop.id}-d${i}`} color="warning">{`  Left out: ${why}`}</Text>
+            ))}
+            <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+              {on ? (
+                <Button key={`loop-stop-${loop.id}`} label="Stop" onPress={() => stopPlayingLoop($, loop.id)} />
+              ) : loop.pedals.length ? (
+                <Button key={`loop-play-${loop.id}`} label="Play" onPress={() => playSavedLoop($, loop.id, null)} />
+              ) : (
+                <Text dimColor>Nothing in it can be played.</Text>
+              )}
+              {on ? null : <Button key={`loop-del-${loop.id}`} label="Delete" dimColor onPress={() => deleteLoop($, loop.id)} />}
+            </Box>
+          </Box>
+        )
+      })}
+    </Box>
+  )
+}
+
+function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, width: number) {
+  const { Box, Text, Button, Input, Select } = els
+  if (rec.on) {
+    return (
+      <Box key="record" flexDirection="column" marginTop={1}>
+        {SectionTitle(els, 'record-title', 'Recording')}
+        <Text color="claude">{`● ${plural(rec.steps.length, 'tool')} in ${plural(rec.turn, 'turn')} so far`}</Text>
+        <Text dimColor>Work with Claude as usual. Loop Pedal notes which commands ran, and when.</Text>
+        <Box flexDirection="row" columnGap={1}>
+          <Button key="rec-stop" label="■ Stop recording" onPress={() => stopRecording($)} />
+        </Box>
+      </Box>
+    )
+  }
+  if (draft) {
+    const kind = ADD_KINDS.find(k => k.value === draft.add) ?? ADD_KINDS[0]!
+    const kept = draft.pedals.filter(x => x.keep).length
+    return (
+      <Box key="record" flexDirection="column" marginTop={1}>
+        {SectionTitle(els, 'draft-title', 'New loop')}
+        {draft.pedals.length === 0 ? <Text dimColor>No pedals yet. Add one below.</Text> : <Text dimColor>Press Keep on each pedal you want. Only kept pedals are saved.</Text>}
+        {draft.skipped ? <Text dimColor>{`${plural(draft.skipped, 'command')} from the recording ${draft.skipped === 1 ? 'was' : 'were'} left out: risky, or not plain words.`}</Text> : null}
+        {draft.pedals.map((x, i) => (
+          <Box key={`draft-${i}`} flexDirection="column">
+            <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+              <Text color={x.keep ? 'success' : undefined} dimColor={!x.keep}>{cut(`${x.keep ? '✓' : '○'} ${pedalText(x.pedal as Pedal)}`, Math.max(40, width * 2))}</Text>
+              <Button key={`draft-keep-${i}`} label={x.keep ? 'Kept' : 'Keep'} dimColor={x.keep} onPress={() => toggleKeep($, i)} />
+            </Box>
+            <Text dimColor>{`  ${x.reason}`}</Text>
+          </Box>
+        ))}
+        <Box flexDirection="column" marginTop={1}>
+          <Select key="draft-kind" label="Add a pedal" options={ADD_KINDS.map(k => ({ value: k.value, label: k.label }))} value={kind.value} onSelect={value => void setDraftKind($, value)} />
+          <Input key="draft-add" placeholder={kind.placeholder} submitLabel="Add" onSubmit={value => void addDraftPedal($, value)} />
+          <Text dimColor>Commands are plain words, like npm run lint or make test, and can be chained with &&. Risky commands are refused.</Text>
+        </Box>
+        <Box flexDirection="column" marginTop={1}>
+          <Input key="draft-name" placeholder="Name this loop, e.g. Ship it" submitLabel={`Save loop (${kept} kept)`} onSubmit={value => void saveDraft($, value)} />
+          <Box flexDirection="row" columnGap={1}>
+            <Button key="draft-discard" label="Discard" dimColor onPress={() => discardDraft($)} />
+          </Box>
+        </Box>
+      </Box>
+    )
+  }
+  return (
+    <Box key="record" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'record-title', 'Record a loop')}
+      <Text dimColor>Press Record, work with Claude as usual, then press Stop. Loop Pedal turns the commands that ran into pedals you can keep. Nothing is written to your settings until you press Play.</Text>
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Button key="rec-start" label="● Record" onPress={() => startRecording($)} />
+        <Button key="draft-new" label="Build one by hand" dimColor onPress={() => newDraft($)} />
+      </Box>
+    </Box>
+  )
+}
+
+// --- Overview (Breadboard) ------------------------------------------------------
+
+function StartView(els: Els, $: $T, snap: Snapshot) {
+  const { Box, Text, Button } = els
+  const layers = snap.layers as Layer[]
+  const all = setupCounts(layers)
+  const mode = startingMode(layers)
+  const modeInfo = MODE_TEXT[mode.mode] ?? { name: mode.mode, text: "a mode Breadboard doesn't know yet" }
+  const toCheck = snap.findings.filter(f => f.severity !== 'info').length
+  const onNames = Object.keys(snap.profiles).map(id => PROFILES.find(p => p.id === id)?.name ?? id)
+
+  // 1. Right now: the setup in five numbers.
+  const now = (
+    <Box key="now" flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} marginTop={1}>
+      <Text bold>Right now, in this project</Text>
+      <Text color="success">{`✓ ${plural(all.allow, 'rule')} ${all.allow === 1 ? 'lets' : 'let'} Claude act without asking`}</Text>
+      <Text color="warning">{`? ${plural(all.ask, 'rule')} ${all.ask === 1 ? 'makes' : 'make'} Claude ask you first`}</Text>
+      <Text color="error">{`✕ ${plural(all.deny, 'rule')} ${all.deny === 1 ? 'blocks' : 'block'} Claude outright`}</Text>
+      <Text>{`↯ ${plural(all.hooks, 'script')} ${all.hooks === 1 ? 'runs' : 'run'} on events (hooks)`}</Text>
+      <Text>{`Mode your files start in: ${modeInfo.name}, which ${modeInfo.text}`}</Text>
+      <Text dimColor>The mode you're in right now shows under the prompt, and you can switch it any time.</Text>
+      <Text dimColor>{onNames.length ? `Presets on: ${onNames.join(', ')}` : 'No presets on'}</Text>
+      {toCheck ? (
+        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+          <Text color="warning">{`▲ ${plural(toCheck, 'thing')} to check`}</Text>
+          <Button key="go-check" label="Show me" onPress={() => goTo($, 'lint')} />
+        </Box>
+      ) : (
+        <Text color="success">Nothing risky found</Text>
+      )}
+    </Box>
+  )
+
+  // 2. How one action gets decided: the real order Claude Code checks in.
+  const steps: [string, string, string, string, string][] = [
+    ['↯', 'claude', `Scripts that run before a tool (hooks) · ${all.gateHooks}`, 'Any one of them can stop the action.', 'step-hooks'],
+    ['✕', 'error', `Blocked list (deny) · ${all.deny}`, 'A match stops it. Nothing below can undo that.', 'step-deny'],
+    ['?', 'warning', `Ask-first list (ask) · ${all.ask}`, 'A match asks you, even if an allow rule also matches.', 'step-ask'],
+    ['✓', 'success', `Allowed list (allow) · ${all.allow}`, 'A match runs it without asking.', 'step-allow'],
+    ['○', 'subtle', 'Nothing matched', `The mode you're in decides. ${modeInfo.name}, the one your files start in, ${modeInfo.text}.`, 'step-mode'],
+  ]
+  const flow = (
+    <Box key="flow" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'flow-title', 'How Claude Code decides on one action')}
+      <Text dimColor>Checked top to bottom. The first answer wins.</Text>
+      <Text dimColor>Claude wants to run a tool</Text>
+      {steps.flatMap(([mark, color, title, effect, key], i) => [
+        <Text key={`${key}-arrow`} dimColor>{'  ↓'}</Text>,
+        <Box key={key} flexDirection="row" gap={1}>
+          <Text color={color} bold>{`${i + 1} ${mark}`}</Text>
+          <Box flexDirection="column" flexShrink={1}>
+            <Text bold>{title}</Text>
+            <Text dimColor>{effect}</Text>
+          </Box>
+        </Box>,
+      ])}
+      <Text dimColor>Rules from every settings file are added together first, so a block in any file beats an allow in any other.</Text>
+    </Box>
+  )
+
+  // 3. Which file wins, for one-value settings.
+  const ladder = (
+    <Box key="ladder" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'ladder-title', 'Which file wins')}
+      <Text dimColor>Rules and scripts add up across files. A one-value setting, such as the model, comes from the highest file that sets it:</Text>
+      {SOURCES.map((src, i) => {
+        const layer = snap.layers.find(l => l.source === src)
+        const c = layer ? setupCounts(layers, src) : null
+        const rules = c ? c.allow + c.ask + c.deny : 0
+        const what = !layer ? 'not in use' : layer.isBroken ? 'broken: not valid JSON, so skipped' : [rules && plural(rules, 'rule'), c!.hooks && plural(c!.hooks, 'script'), c!.settings && plural(c!.settings, 'setting')].filter(Boolean).join(' · ') || 'empty'
+        return (
+          <Box key={`rank-${src}`} flexDirection="row" gap={1}>
+            <Text color={layer ? 'claude' : undefined} dimColor={!layer} bold>{String(i + 1)}</Text>
+            <Box flexDirection="column" flexShrink={1}>
+              <Text dimColor={!layer}>{`${plainName(src)}${EDITABLE.has(src) ? '' : ' (locked)'}`}</Text>
+              <Text dimColor color={layer?.isBroken ? 'error' : undefined}>{what}</Text>
+            </Box>
+          </Box>
+        )
+      })}
+    </Box>
+  )
+
+  // 4. What do you want to do?
+  const goals = (
+    <Box key="goals" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'goals-title', 'What do you want to do?')}
+      {GOALS.map(([goal, id, label]) => (
+        <Box key={`goal-${id}`} flexDirection="row" columnGap={1} flexWrap="wrap">
+          <Box flexShrink={1}>
+            <Text>{goal}</Text>
+          </Box>
+          <Button key={`go-${id}`} label={label} onPress={() => goTo($, id)} />
+        </Box>
+      ))}
+    </Box>
+  )
+
+  // 5. The words.
+  const words = (
+    <Box key="words" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'words-title', 'Words used here')}
+      {WORDS.map(([word, meaning]) => (
+        <Box key={`word-${word}`} flexDirection="column">
+          <Text bold>{word}</Text>
+          <Text dimColor>{meaning}</Text>
+        </Box>
+      ))}
+    </Box>
+  )
+
+  return (
+    <Box flexDirection="column">
+      {now}
+      {flow}
+      {ladder}
+      {goals}
+      {words}
+    </Box>
+  )
+}
+
+// --- Settings ---------------------------------------------------------------
+
+function hookLine(item: HookItem): string {
+  const when = EVENT_WORD[item.event] ?? item.event
+  const which = item.matcher && item.matcher !== '*' ? `, for ${item.matcher}` : ''
+  return `${when} (${item.event})${which}`
+}
+
+function SettingsView(els: Els, $: $T, snap: Snapshot, width: number) {
+  const { Box, Text, Button } = els
+  const items = itemsOf(snap)
+  const sections = SOURCES.flatMap((src, rank) => {
+    const layer = snap.layers.find(l => l.source === src)
+    if (!layer) return []
+    const mine = items.filter(i => i.source === src)
+    const canEdit = EDITABLE.has(src) && !layer.isBroken
+    const groups = (['deny', 'ask', 'allow'] as const).flatMap(list => {
+      const rules = mine.filter((i): i is Extract<Item, { kind: 'rule' }> => i.kind === 'rule' && i.list === list)
+      if (rules.length === 0) return []
+      return [
+        <Text key={`${src}-${list}-head`} color={LIST_COLOR[list]} bold>{`${LIST_MARK[list]} ${LIST_WORD[list]} (${list}) · ${rules.length}`}</Text>,
+        ...rules.map(item => {
+          const tag = list === 'allow' ? classifyRule(item.rule) : null
+          return (
+            <Box key={item.id} flexDirection="row" columnGap={1} flexWrap="wrap">
+              <Text>{cut(`  ${item.rule}`, Math.max(20, width - 4))}</Text>
+              {tag && tag.risk !== 'routine' && tag.risk !== 'safe' ? <Text color={tag.risk === 'never' ? 'error' : 'warning'}>[{ALLOW_TAG[tag.risk]}]</Text> : null}
+              {canEdit && list === 'allow' ? <Button key={`drop-${item.id}`} label="Stop allowing" dimColor onPress={() => dropAllowRule($, item.id)} /> : null}
+            </Box>
+          )
+        }),
+      ]
+    })
+    const hooks = mine.filter((i): i is HookItem => i.kind === 'hook')
+    const settings = mine.filter((i): i is Extract<Item, { kind: 'setting' }> => i.kind === 'setting')
+    return [
+      <Box key={`layer-${src}`} flexDirection="column" marginTop={1}>
+        <Box flexDirection="row" gap={1}>
+          <Text color="claude" bold>{String(rank + 1)}</Text>
+          <Text bold>{plainName(src)}</Text>
+          {EDITABLE.has(src) ? null : <Text dimColor>(locked)</Text>}
+        </Box>
+        <Text dimColor>{SOURCE_ROLE[src]}</Text>
+        {layer.path ? <Text dimColor>{cut(layer.path, width)}</Text> : null}
+        {layer.isBroken ? <Text color="error">This file isn't valid JSON, so Claude Code skips it. Fix it in an editor; Breadboard won't change it.</Text> : null}
+        {mine.length === 0 && !layer.isBroken ? <Text dimColor>  Nothing set here.</Text> : null}
+        {groups}
+        {hooks.length > 0 ? <Text bold>{`↯ Scripts on events (hooks) · ${hooks.length}`}</Text> : null}
+        {hooks.map(item => (
+          <Box key={item.id} flexDirection="column">
+            <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+              <Text>{`  ${hookLine(item)}`}</Text>
+              {canEdit ? <Button key={`park-${item.id}`} label="Switch off" dimColor onPress={() => parkHook($, item.id, false)} /> : null}
+            </Box>
+            <Text dimColor>{cut(`    runs ${describeItem(item).split('→ ').slice(1).join('→ ')}`, Math.max(20, width))}</Text>
+          </Box>
+        ))}
+        {settings.length > 0 ? <Text bold>{`⚙ Other settings · ${settings.length}`}</Text> : null}
+        {settings.map(item => (
+          <Text key={item.id}>{cut(`  ${describeItem(item)}`, Math.max(20, width))}</Text>
+        ))}
+      </Box>,
+    ]
+  })
+  return (
+    <Box flexDirection="column">
+      {snap.layers.length === 0 ? <Text dimColor>No settings files yet, so everything is at Claude Code's defaults.</Text> : null}
+      {sections}
+      {snap.parked.length > 0 ? (
+        <Box flexDirection="column" marginTop={1}>
+          <Text bold>Switched off by Breadboard</Text>
+          <Text dimColor>Breadboard took these scripts out of your settings and kept a copy, so you can put each one back.</Text>
+          {snap.parked.map((ph, i) => (
+            <Box key={`parked-${i}`} flexDirection="row" columnGap={1} flexWrap="wrap">
+              <Text dimColor>{cut(`  ↯ ${hookText(ph)}`, Math.max(20, width - 4))}</Text>
+              <Button key={`restore-${i}`} label="Switch on again" onPress={() => unparkHook($, ph.parkId, false)} />
+            </Box>
+          ))}
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
+
+// --- To check -----------------------------------------------------------------
+
+function CheckView(els: Els, $: $T, snap: Snapshot) {
+  const { Box, Text, Button } = els
+  const legend = (
+    <Box key="legend" flexDirection="column" marginTop={1}>
+      <Text color={SEV_COLOR.high}>{`${SEV_MARK.high} ${SEV_WORD.high}: could let something harmful through`}</Text>
+      <Text color={SEV_COLOR.warn}>{`${SEV_MARK.warn} ${SEV_WORD.warn}: probably not what you meant`}</Text>
+      <Text color={SEV_COLOR.info}>{`${SEV_MARK.info} ${SEV_WORD.info}: no action needed`}</Text>
+    </Box>
+  )
+  if (snap.findings.length === 0) {
+    return <Text color="success">{`Nothing to check. Breadboard looked at ${plural(snap.layers.length, 'settings file')}.`}</Text>
+  }
+  return (
+    <Box flexDirection="column">
+      {legend}
+      {snap.findings.slice(0, 30).map(f => (
+        <Box key={`f-${f.id}`} flexDirection="column" marginTop={1}>
+          <Text color={SEV_COLOR[f.severity]} bold>{`${SEV_MARK[f.severity]} ${SEV_WORD[f.severity]}`}</Text>
+          <Text bold>{f.title}</Text>
+          <Text dimColor>{f.detail.charAt(0).toUpperCase() + f.detail.slice(1)}</Text>
+          {f.fix?.kind === 'remove-rule' ? <Button key={`fix-${f.id}`} label="Stop allowing this rule" onPress={() => dropAllowRule($, f.fix!.itemId)} /> : null}
+          {f.fix?.kind === 'park-hook' ? <Button key={`fix-${f.id}`} label="Switch this script off" onPress={() => parkHook($, f.fix!.itemId, false)} /> : null}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+// --- History --------------------------------------------------------------------
+
+function decidedBy(r: ActivityRow): string {
+  if (r.rule) return `${r.decision === 'deny' ? 'blocked list' : r.decision === 'ask' ? 'ask-first list' : 'allowed list'}: ${r.rule}`
+  if (r.hook) return `script: ${r.hook}`
+  if (r.setting) return `setting: ${r.setting}`
+  if (r.reason) return r.reason
+  return 'no rule matched, so the mode decided'
+}
+
+function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width: number) {
+  const { Box, Text, Button } = els
+  const rows = [...acts].reverse().slice(0, 25)
+  return (
+    <Box flexDirection="column">
+      <Box marginTop={1}>{SectionTitle(els, 'history-title', 'This session')}</Box>
+      {rows.length === 0 ? <Text dimColor>Nothing yet.</Text> : null}
+      {rows.map((r, i) => {
+        const answer = r.outcome === 'ran' ? ' · you said yes' : r.outcome === 'refused' ? ' · you said no' : ''
+        return (
+          <Box key={`a-${r.id ?? i}`} flexDirection="column">
+            <Box flexDirection="row" gap={1}>
+              <Text color={LIST_COLOR[r.decision]} bold>{`${LIST_MARK[r.decision]} ${OUTCOME_WORD[r.decision]}`}</Text>
+              <Box flexShrink={1}>
+                <Text>{cut(`${r.tool} ${r.subject}`, Math.max(16, width - 14))}</Text>
+              </Box>
+            </Box>
+            <Text dimColor>{cut(`   ${decidedBy(r)}${answer}`, Math.max(20, width))}</Text>
+          </Box>
+        )
+      })}
+      <Box flexDirection="column" marginTop={1}>
+        {SectionTitle(els, 'friction-title', 'You keep saying yes to these')}
+        {snap.suggestions.length === 0 ? (
+          <Text dimColor>None yet. Once you approve the same kind of command 3 or more times, and never refuse it, it shows up here. Risky commands never do.</Text>
+        ) : (
+          <Text dimColor>Allow one here and Claude stops asking for it in this project. You see the exact rule before anything changes.</Text>
+        )}
+        {snap.suggestions.map(s => (
+          <Box key={`s-${s.prefix}`} flexDirection="row" columnGap={1} flexWrap="wrap">
+            <Text>{cut(`  ${s.prefix} — you said yes ${s.approved}×`, Math.max(20, width - 4))}</Text>
+            {s.risk === 'runs-code' ? <Text color="warning">[runs project code]</Text> : null}
+            <Button key={`allow-${s.prefix}`} label="Always allow here" dimColor onPress={() => allowSuggestion($, s.prefix, null)} />
+          </Box>
+        ))}
+      </Box>
+    </Box>
+  )
+}
+
+// --- Presets ------------------------------------------------------------------
+
+function PhoneBox(els: Els, $: $T, snap: Snapshot) {
+  const { Box, Text, Button } = els
+  const rows = (['remoteControlAtStartup', 'inputNeededNotifEnabled'] as const).map(key => {
+    const { value, source } = effective(snap.layers as Layer[], key)
+    const isLocked = source === 'policy' || source === 'flag'
+    const state = value === true ? 'on' : value === false ? 'off' : 'not set here (your account decides)'
+    const short = key === 'remoteControlAtStartup' ? 'auto' : 'push'
+    return (
+      <Box key={`phone-${short}`} flexDirection="column" marginTop={1}>
+        <Text>{PHONE_LABEL[key]}</Text>
+        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+          <Text color={value === true ? 'success' : undefined} dimColor={value !== true}>{`  ${state}${isLocked ? ` (set by ${plainName(source!)})` : ''}`}</Text>
+          {isLocked ? null : value === true ? (
+            <Button key={`phone-${short}-off`} label="Turn off" dimColor onPress={() => setPhoneKey($, key, false, false)} />
+          ) : (
+            <Button key={`phone-${short}-on`} label="Turn on" onPress={() => setPhoneKey($, key, true, false)} />
+          )}
+        </Box>
+      </Box>
+    )
+  })
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Text bold>Your phone (Remote Control)</Text>
+      <Text dimColor>Remote Control lets you watch and answer this session from the Claude app on your phone.</Text>
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Text>Connect this session now</Text>
+        <Button key="phone-connect" label="Connect my phone" onPress={() => connectPhone($, false)} />
+      </Box>
+      {rows}
+      <Text dimColor>In the Desktop app, auto-connect has its own switch: Settings, then Code, then "Connect new sessions to Remote Control".</Text>
+    </Box>
+  )
+}
+
+function changeText(id: string, patch: { allow?: string[]; ask?: string[]; deny?: string[] }): string {
+  const parts = [
+    patch.ask?.length ? plural(patch.ask.length, 'ask-first rule') : '',
+    patch.deny?.length ? plural(patch.deny.length, 'blocking rule') : '',
+    patch.allow?.length ? plural(patch.allow.length, 'allow rule') : '',
+  ].filter(Boolean)
+  if (parts.length === 0) return id === 'sprint' ? 'Nothing yet. It learns from the commands you approve.' : 'Nothing to add.'
+  return `Adds ${parts.join(' and ')} to this project's private settings file (settings.local.json).`
+}
+
+function PresetsView(els: Els, $: $T, snap: Snapshot, width: number) {
+  const { Box, Text, Button } = els
+  const chooser = (
+    <Box key="chooser" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'chooser-title', 'Which one fits?')}
+      {PROFILES.map(profile => (
+        <Box key={`pick-${profile.id}`} flexDirection="column">
+          <Text color="claude" bold>{`→ ${profile.name}`}</Text>
+          <Box paddingLeft={2}>
+            <Text>{sentence(PRESET_GUIDE[profile.id]?.when ?? profile.summary)}</Text>
+          </Box>
+        </Box>
+      ))}
+      <Text dimColor>Careful and Away can be on together. All three only touch this project.</Text>
+    </Box>
+  )
+  return (
+    <Box flexDirection="column">
+      {chooser}
+      {PROFILES.map(profile => {
+        const on = snap.profiles[profile.id]
+        const patch = profile.id === 'sprint' ? { allow: snap.suggestions.flatMap(s => s.rules) } : profile.patch
+        const guide = PRESET_GUIDE[profile.id]
+        const preview = [...(patch.deny ?? []).map(r => `block ${r}`), ...(patch.ask ?? []).map(r => `ask ${r}`), ...(patch.allow ?? []).map(r => `allow ${r}`)]
+        return (
+          <Box key={`p-${profile.id}`} flexDirection="column" marginTop={1} borderStyle="round" borderColor={on ? 'success' : 'subtle'} paddingX={1}>
+            <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+              <Text bold color="claude">{profile.name}</Text>
+              {on && on.missing?.length ? <Text color="error">● on, {on.missing.length} rule(s) missing</Text> : on ? <Text color="success">● on</Text> : <Text dimColor>off</Text>}
+            </Box>
+            {guide ? <Text>{`Use it when ${guide.when}.`}</Text> : null}
+            {guide ? <Text>{`Claude asks you ${guide.how}. ${guide.why}`}</Text> : null}
+            <Text>{`What it changes: ${changeText(profile.id, patch)}`}</Text>
+            <Text dimColor>{profile.summary}</Text>
+            {preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
+            <Box flexDirection="row" gap={1}>
+              {on ? (
+                <Button key={`off-${profile.id}`} label={`Turn ${profile.name} off`} onPress={() => removeProfile($, profile.id, false)} />
+              ) : (
+                <Button key={`on-${profile.id}`} label={`Apply ${profile.name}`} onPress={() => applyProfile($, profile.id, null)} />
+              )}
+            </Box>
+            {profile.id === 'away' ? PhoneBox(els, $, snap) : null}
+          </Box>
+        )
+      })}
+      <Text dimColor>{cut(`File: ${snap.root}/.claude/settings.local.json`, Math.max(40, width * 2))}</Text>
+    </Box>
+  )
+}
+
+// --- Ask ------------------------------------------------------------------------
+
+function AskView(els: Els, $: $T, mech: Mechanic, acts: ActivityRow[]) {
+  const { Box, Text, Button, Input, Markdown } = els
+  const lastBlocked = [...acts].reverse().find(r => r.decision !== 'allow')
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Input key="ask" placeholder="e.g. Why does Claude keep asking before npm test?" submitLabel="Ask" onSubmit={value => void askMechanic($, value)} />
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Button key="explain" label="Explain my setup" onPress={() => askMechanic($, 'Explain my setup in plain words: what runs automatically, what asks me, what is blocked, and anything that looks wrong.')} />
+        {lastBlocked ? (
+          <Button key="why" label="Why was the last action stopped?" onPress={() => askMechanic($, `Why was this call ${lastBlocked.decision === 'deny' ? 'blocked' : 'held for my approval'}: ${lastBlocked.tool} ${JSON.stringify(lastBlocked.subject)}? What should I change, if anything?`)} />
+        ) : null}
+      </Box>
+      {mech.status === 'thinking' ? <Text dimColor>Thinking about: {mech.question}</Text> : null}
+      {mech.status === 'done' || mech.status === 'error' ? (
+        <Box flexDirection="column" marginTop={1}>
+          <Text dimColor>Q: {mech.question}</Text>
+          <Markdown text={mech.answer} />
+          <Text dimColor>Written by a model from your board. It can be wrong, and it changed nothing.</Text>
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Commands (also the way in where no pane is drawn: Remote Control, claude -p)
+// ---------------------------------------------------------------------------
+
+function lintText(snap: Snapshot): string {
+  if (snap.findings.length === 0) return `Breadboard: nothing to check across ${snap.layers.length} settings file(s).`
+  const word = { high: 'risky', warn: 'worth a look', info: 'for your information' } as const
+  return [
+    `Breadboard found ${snap.findings.length} thing(s) to check across ${snap.layers.length} settings file(s):`,
+    ...snap.findings.slice(0, 20).map(f => `- [${word[f.severity]}] ${f.title}\n  ${f.detail}`),
+  ].join('\n')
+}
+
+const HELP = `Breadboard: every setting that controls what Claude may do, on one board.
+/breadboard            open the board (or press Open board above the prompt)
+/breadboard lint       list the things to check across every settings file
+/breadboard why <q>    ask the helper a question about your setup
+/breadboard undo       undo Breadboard's last change in this project (asks first if that loosens)`
+
+async function runCommand($: $T, e: { args: string; origin?: unknown }, name: 'pedal' | 'breadboard'): Promise<{ text: string }> {
+  const [sub = '', ...rest] = e.args.trim().split(/\s+/)
+  if (sub === 'lint') {
+    await refresh($, true)
+    const snap = await read($, snapAtom)
+    return { text: snap ? lintText(snap) : 'Breadboard: no snapshot yet.' }
+  }
+  if (sub === 'why' || sub === 'ask') {
+    const answer = await askMechanic($, rest.join(' '))
+    // Labelled, so neither you nor the agent reading this mistakes it for Claude Code's own output.
+    return { text: answer ? `Breadboard helper (written by a model; it can be wrong and it changed nothing):\n\n${answer}` : 'Ask a question after "why", e.g. /breadboard why does npm test keep asking?' }
+  }
+  if (sub === 'undo') {
+    // Undo can loosen (it can bring back a rule Breadboard removed), so only a
+    // person may run it: typed at the terminal or sent from their phone.
+    // A peer session, a channel, a scheduled task or the agent's own
+    // tooling cannot.
+    const kind = (e.origin as { kind?: string } | undefined)?.kind
+    if (kind !== 'composer' && kind !== 'bridge') {
+      return { text: 'Breadboard: undo runs only when you type it yourself (or send it from your phone with Remote Control). Use the Undo button on the board.' }
+    }
+    // "undo confirm" confirms only the undo you were shown; otherwise it shows you first.
+    const shown = await read($, confirmAtom)
+    const confirmAt = rest[0] === 'confirm' && shown?.kind === 'undo' ? Number(shown.arg) : null
+    if (confirmAt !== null) await setPending($, null)
+    const message = await undoLast($, confirmAt)
+    await refresh($, true)
+    if (message) return { text: message }
+    const pending = await read($, confirmAtom)
+    return { text: `${pending?.text ?? 'This undo loosens your settings.'}\nRun /breadboard undo confirm to go ahead, or press Confirm on the board.` }
+  }
+  if (sub === 'help') return { text: HELP }
+  await refresh($, true)
+  await update($, tabAtom, () => (name === 'breadboard' ? 'home' : 'loop'))
+  const opened = await $.ui.open({ id: PANE, title: 'Loop Pedal', focus: true })
+  if (!opened.isPlaced) {
+    const snap = await read($, snapAtom)
+    return { text: `${snap ? lintText(snap) : ''}\n\n${HELP}` }
+  }
+  return { text: name === 'breadboard' ? 'Loop Pedal opened on Breadboard.' : 'Loop Pedal opened.' }
+}
+
+// ---------------------------------------------------------------------------
+// Registration
+// ---------------------------------------------------------------------------
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    await $.command.register({ name: 'pedal', description: 'Open Loop Pedal: the loop Claude runs, and the pedals on each beat' })
+    await $.command.register({ name: 'breadboard', description: "Open Breadboard, Loop Pedal's settings board" })
+    await refresh($, true).catch(() => undefined)
+    $.clock.every(REFRESH_MS, async () => {
+      await refresh($).catch(() => undefined)
+    })
+    return started
+  })
+
+  on('command.run', { command: 'pedal' }, async ($, e) => runCommand($, e, 'pedal'))
+  on('command.run', { command: 'breadboard' }, async ($, e) => runCommand($, e, 'breadboard'))
+
+  // A new turn: the loop starts again at beat 1. Subagents' turns don't move it.
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      await setLive($, () => ({ phase: 'prompt', tool: '', subject: '', laps: 0 }))
+      try {
+        const rec = await read($, recordingAtom)
+        if (rec.on && rec.steps.some(st => st.turn === rec.turn)) await update($, recordingAtom, r => ({ ...r, turn: r.turn + 1 }))
+      } catch {
+        // best effort
+      }
+    }
+    return next(e)
+  })
+
+  // Watch every permission decision. Returns core's verdict untouched.
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    if (e.tool_use_id && !e.op) {
+      await setLive($, live => ({ ...live, phase: 'before', tool: e.tool, subject: cut(subjectOf(e.tool, e.input), 60) }))
+      const rec = await read($, recordingAtom).catch(() => null)
+      if (rec?.on) await recordStep($, { id: e.tool_use_id, turn: 0, tool: e.tool, ...(e.tool === 'Bash' ? { command: rawSubjectOf(e.input) } : {}), decision: verdict.decision })
+    }
+    if (e.tool_use_id && !e.op) {
+      try {
+        await recordDecision($, {
+          at: await $.clock.now(),
+          id: e.tool_use_id,
+          tool: e.tool,
+          subject: subjectOf(e.tool, e.input),
+          // Friction is judged on the whole raw command, never the trimmed display text.
+          ...(e.tool === 'Bash' ? { risk: classifyCommand(rawSubjectOf(e.input)).risk, prefix: commandPrefix(rawSubjectOf(e.input)) } : {}),
+          decision: verdict.decision,
+          rule: verdict.rule,
+          hook: verdict.hook,
+          setting: verdict.setting,
+          reason: verdict.reason,
+        })
+      } catch {
+        // recording is best effort; the verdict stands either way
+      }
+    }
+    return verdict
+  }).catch(($, e, next) => next(e)) // an observer never decides: on any failure, core's verdict stands
+
+  // Learn whether an ask was approved: the call either runs or it doesn't.
+  on('tool.call', async ($, e, next) => {
+    await setLive($, live => ({ ...live, phase: 'tool', tool: e.tool }))
+    const ran = await next(e)
+    await setLive($, live => ({ ...live, phase: 'after', laps: live.laps + 1 }))
+    try {
+      const refused = ran.deny !== undefined || (ran.isError === true && /reject|denied|declined|refused/i.test(String(ran.text ?? '')))
+      await recordOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
+      await recordStepOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
+    } catch {
+      // best effort
+    }
+    return ran
+  }).catch(($, e, next) => next(e)) // replays the call's own result if it already ran; never blocks
+
+  // Asks that never reached a tool call by the end of the turn were refused.
+  on('turn.complete', async ($, e, next) => {
+    if (!(e as { agentId?: string }).agentId) await setLive($, live => ({ ...live, phase: 'finish' }))
+    try {
+      const list = await read($, activityAtom)
+      for (const r of list) {
+        if (r.decision === 'ask' && !r.outcome && r.id && r.tool === 'Bash') await recordOutcome($, r.id, 'refused')
+      }
+    } catch {
+      // best effort
+    }
+    return next(e)
+  })
+
+  // A one-line band above the prompt: the board's state, and a button to open it.
+  // Drawing reads only atoms, so it costs nothing while you type.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    const snap = await read($, snapAtom)
+    if (!snap) return next(e)
+    const pending = await read($, confirmAtom)
+    const live = await read($, liveAtom)
+    const rec = await read($, recordingAtom)
+    const playingNames = Object.values(snap.playing ?? {}).map(x => x.name)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const toCheck = snap.findings.filter(f => f.severity !== 'info').length
+    const active = Object.keys(snap.profiles).map(id => PROFILES.find(x => x.id === id)?.name ?? id)
+    const isWorking = live.phase !== 'idle' && live.phase !== 'finish'
+    const beat = { idle: '', prompt: 'on your message', before: 'before a tool', tool: `running ${live.tool}`, after: 'after a tool', finish: '' }[live.phase]
+    return (
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Text bold color="claude">Loop Pedal</Text>
+        <Text color={isWorking ? 'claude' : undefined} dimColor={!isWorking}>{isWorking ? `● ${beat}` : '○ idle'}</Text>
+        {rec.on ? <Text color="error">· ● recording</Text> : null}
+        {playingNames.length ? <Text color="success">{`· ▶ ${playingNames.join(', ')}`}</Text> : null}
+        {toCheck ? <Text color="warning">{`· ${toCheck} thing${toCheck === 1 ? '' : 's'} to check`}</Text> : null}
+        {active.length ? <Text dimColor>· {active.join(' and ')} on</Text> : null}
+        {pending ? <Text color="warning">· a change is waiting for your Confirm</Text> : null}
+        <Button key="bb-open" label="Open" onPress={() => openBoard($)} />
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const els = $.ui.resolve(e)
+    const { Box, Text, Button } = els
+    // Draw to the width the pane really has: a docked side panel can be 38 columns.
+    const width = Math.max(24, (e.props.bodyColumns ?? 80) - 2)
+    const tab = await read($, tabAtom)
+    const snap = await read($, snapAtom)
+    const acts = await read($, activityAtom)
+    const pending = await read($, confirmAtom)
+    const notice = await read($, noticeAtom)
+    const mech = await read($, mechanicAtom)
+    const live = await read($, liveAtom)
+    const rec = await read($, recordingAtom)
+    const draft = await read($, draftAtom)
+
+    if (!snap) return <Text dimColor>Reading your settings…</Text>
+
+    const body =
+      tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width)
+      : tab === 'board' ? SettingsView(els, $, snap, width)
+      : tab === 'lint' ? CheckView(els, $, snap)
+      : tab === 'activity' ? HistoryView(els, $, snap, acts, width)
+      : tab === 'profiles' ? PresetsView(els, $, snap, width)
+      : tab === 'mechanic' ? AskView(els, $, mech, acts)
+      : StartView(els, $, snap)
+
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+          <Text bold color="claude">Loop Pedal</Text>
+          <Button key="refresh" label="Refresh" dimColor onPress={() => refresh($, true)} />
+          <Button key="undo" label="Undo last change" dimColor onPress={() => pressUndo($)} />
+        </Box>
+        <Text dimColor>{cut(snap.root, width)}</Text>
+        {TabBar(els, $, tab, snap, acts)}
+        {pending ? (
+          <Box flexDirection="column" borderStyle="round" borderColor="warning" paddingX={1}>
+            <Text color="warning">{pending.text}</Text>
+            <Box flexDirection="row" gap={1}>
+              <Button key="confirm" label="Confirm" onPress={() => confirmPending($)} />
+              <Button key="cancel" label="Cancel" onPress={() => cancelPending($)} />
+            </Box>
+          </Box>
+        ) : notice ? (
+          <Text dimColor>{notice}</Text>
+        ) : null}
+        <Box marginTop={1}>
+          <Text dimColor>{TAB_LEAD[tab]}</Text>
+        </Box>
+        {body}
+      </Box>
+    )
+  })
+}
+
+// Exported for tests.
+export { commandPrefix }

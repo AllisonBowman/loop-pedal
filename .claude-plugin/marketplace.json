@@ -1,0 +1,13 @@
+{
+  "name": "loop-pedal",
+  "owner": {
+    "name": "Allison Bowman"
+  },
+  "plugins": [
+    {
+      "name": "loop-pedal",
+      "source": "./"
+    }
+  ],
+  "description": "Loop Pedal: the loop Claude runs, with the pedals (hooks) on each beat, live; record and replay your own loops; Breadboard, the settings board, behind it."
+}
