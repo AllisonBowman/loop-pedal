@@ -476,7 +476,7 @@ test("Breadboard's Overview: the setup in numbers, how one action is decided, an
   expect(await term.find({ type: 'Text', text: /^Your setup at a glance\.$/ })).toBeDefined()
   await term.press({ key: 'help' })
   expect(await term.find({ type: 'Text', text: /^Script on an event \(hook\)$/ })).toBeDefined()
-  expect(await term.find({ type: 'Text', text: /^Manual is the mode your files start in\. It asks before/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^Manual is the mode your files start in\./ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /^What your setup lets Claude do/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /^A match stops it\. Nothing below can undo that\.$/ })).toBeDefined()
   await term.press({ key: 'help' })
@@ -563,12 +563,17 @@ test('Presets says when to use each one and what it changes, with the exact rule
   expect(String(dial?.props.alt)).toMatch(/Careful \(off\) and Away \(off\) make Claude ask more; Sprint \(off\) makes it ask less\.$/)
   expect(await ui.find({ type: 'Text', text: /^Use it when you're stepping away/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^\? \+\d+ ask first$/ })).toBeDefined()
-  // The exact rules stay in view either way.
-  expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
+  // What the rules cause is said in plain words: which kind of action, on what, and why it matters.
+  expect(await ui.find({ type: 'Text', text: /^✕ Claude can never · 11$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^any file named \.env · any file matching \.env\.\* · anything under ~\/\.ssh · anything under ~\/\.aws · \+7 more$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^→ reads secrets$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Ask before anything that reaches the network/ })).toBeDefined()
   await ui.press({ key: 'on-careful' })
   expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).toMatch(/Careful \(on\) and Away \(off\)/)
   await ui.press({ key: 'help' })
   expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeDefined()
+  // The exact rule text is one press away.
+  expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Claude asks you less often\. It allows only commands you already approved/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^What it changes: Adds \d+ ask-first rules and \d+ blocking rules to this project's private settings file/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
@@ -652,6 +657,12 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
     expect(await ui.find({ type: 'Text', text: /^goes straight to Claude$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^no tools used yet this session$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^straight back to you$/ })).toBeDefined()
+    // The Gate's numbers are spelled out: what Claude may do freely, and what each script does.
+    expect(await ui.find({ type: 'Text', text: /^✓ Claude can freely · 2$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^any command at all · git status$/ })).toBeDefined()
+    expect((await ui.findAll({ type: 'Text', text: /^Runs before a command \(Bash\), and can stop it$/ })).length).toBe(2)
+    // A script that can't do its job says so right where it sits.
+    expect(await ui.find({ type: 'Text', text: /^■ Hook script is missing: ~\/\.claude\/hooks\/last-week-guard\.sh$/ })).toBeDefined()
     // Explain adds what the class means and what a script there can do.
     expect(await ui.find({ type: 'Text', text: /^A script here can stop the tool\. This is the only step that can\.$/ })).toBeUndefined()
     await ui.press({ key: 'help' })

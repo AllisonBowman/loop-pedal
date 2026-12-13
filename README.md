@@ -50,6 +50,33 @@ Inside **Act**, each tool call is one kind of action:
 
 The class shows as a tag on each step of the ring, under each step's name, in the line above the prompt, and beside every call on History, which also charts the session by kind of action. The classes live in `hooks/ontology.ts`.
 
+## What the numbers cause
+
+A count says how many. Under it, Loop Pedal says what happens because of them: which kind of action, on what, and why it matters, built from your own rules.
+
+```
+2 Before a tool runs
+class Gate
+here  2 scripts can stop it · 3 blocked · 4 ask first · 5 allowed
+✕ Claude can never · 3
+  read  any file named .env · anything under ~/.ssh
+        → reads secrets
+  run   rm -rf …
+        → recursive or forced delete
+? Claude asks you before it can · 4
+  edit  anything under .claude in this project
+  run   git push … · curl …
+        → publishes to a remote
+✓ Claude can freely · 5
+  run   npm test … · any command at all · git status
+  use   create_issue from the github server
+Runs before a command (Bash), and can stop it
+  ↯ ~/.claude/hooks/last-week-guard.sh
+  ■ Hook script is missing: ~/.claude/hooks/last-week-guard.sh
+```
+
+The same breakdown sits under the ladder on Overview and on each preset card, so "+34 ask first" says what the 34 are for. On Settings, every rule and script has its plain-words meaning beside the exact text. A script with a problem says so where it sits. The wording comes from `hooks/explain.ts`.
+
 ## What it does
 
 | Where | What you get |
@@ -141,7 +168,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/ontology.ts` is the classes: what kind of step each beat is, what kind of action each tool is, and what a step does in this project. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
+`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/ontology.ts` is the classes: what kind of step each beat is, what kind of action each tool is, and what a step does in this project. `hooks/explain.ts` turns a rule or a script into plain words and groups rules by what they cause. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
 
 ## License
 

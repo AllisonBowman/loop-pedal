@@ -64,6 +64,7 @@ import { loopAlt, loopSvg } from './loopsvg'
 import type { LoopPicture, PictureBeat } from './loopsvg'
 import { ACT_CLASSES, ACT_INFO, STEP_CLASS, STEP_CLASSES, STEP_INFO, actClassOf, hereParts, tallyActs } from './ontology'
 import type { BeatSetup, StepBeat, StepClass } from './ontology'
+import { LIST_OUTCOME, explainHook, explainRule, firstFew, groupEffects } from './explain'
 import { actsAlt, actsSvg, checksAlt, checksSvg, decideAlt, decideSvg, dialAlt, dialSvg, historyAlt, historySvg, setupAlt, setupSvg, stackAlt, stackSvg } from './pictures'
 import type { StackLayer } from './pictures'
 
@@ -1222,6 +1223,45 @@ function loopOf(hk: HookItem, playing: Record<string, SnapshotPlaying>): { pedal
   return null
 }
 
+/**
+ * What the rules cause, in plain words: for each list, one line per kind of
+ * action with the things it names, and why they matter. A count says how
+ * many; this says what happens because of them.
+ */
+function Effects(els: Els, key: string, rules: readonly { list: ListName; rule: string }[], max: number, indent = 0) {
+  const { Box, Text } = els
+  const groups = groupEffects(rules)
+  if (groups.length === 0) return <Text key={key} dimColor>No rules, so the mode decides every time.</Text>
+  return (
+    <Box key={key} flexDirection="column" paddingLeft={indent}>
+      {(['deny', 'ask', 'allow'] as const).flatMap(list => {
+        const mine = groups.filter(g => g.list === list)
+        if (mine.length === 0) return []
+        const n = mine.reduce((a, g) => a + g.count, 0)
+        return [
+          <Text key={`${key}-${list}`} color={LIST_COLOR[list]} bold>{`${LIST_MARK[list]} ${LIST_OUTCOME[list]} · ${n}`}</Text>,
+          ...mine.map(g => (
+            <Box key={`${key}-${list}-${g.act}-${g.verb}`} flexDirection="column" paddingLeft={2}>
+              <Box flexDirection="row" columnGap={1}>
+                <Text bold>{g.verb}</Text>
+                <Box flexShrink={1}>
+                  <Text>{firstFew(g.targets, max)}</Text>
+                </Box>
+              </Box>
+              {g.whys.length ? <Text dimColor>{`→ ${firstFew(g.whys, 3)}`}</Text> : null}
+            </Box>
+          )),
+        ]
+      })}
+    </Box>
+  )
+}
+
+/** Every permission rule in the snapshot, with the list it is in. */
+function rulesOf(snap: Snapshot): { list: ListName; rule: string }[] {
+  return itemsOf(snap).flatMap(i => (i.kind === 'rule' ? [{ list: i.list, rule: i.rule }] : []))
+}
+
 /** Theme colour for each step class, so the same class looks the same everywhere. */
 const CLASS_COLOR: Record<StepClass, string | undefined> = { prepare: 'suggestion', receive: 'suggestion', gate: 'warning', act: 'claude', check: 'success', handback: 'suggestion' }
 
@@ -1248,23 +1288,28 @@ function StepFacts(els: Els, beat: StepBeat, here: string[], help: boolean, inde
   )
 }
 
-function PedalRows(els: Els, beat: string, pedals: HookItem[], width: number, playing: Record<string, SnapshotPlaying> = {}) {
+function PedalRows(els: Els, beat: string, pedals: HookItem[], width: number, playing: Record<string, SnapshotPlaying> = {}, findings: Snapshot['findings'] = []) {
   const { Box, Text } = els
   if (pedals.length === 0) return [<Text key={`${beat}-none`} dimColor>{'    no pedals'}</Text>]
   return pedals.map(hk => {
     const mine = loopOf(hk, playing)
+    const pedal = pedalOfHook({ event: hk.event, matcher: hk.matcher, handler: hk.handler })
     const what = mine ? (mine.pedal.kind === 'run' ? `run ${mine.pedal.command}` : `remind Claude "${mine.pedal.note}"`) : describeItem(hk).split('→ ').slice(1).join('→ ')
     const where = mine ? `loop "${mine.name}"` : `${hk.matcher && hk.matcher !== '*' && BEAT_OF_EVENT[hk.event] !== 'finish' ? `for ${hk.matcher} · ` : ''}${plainName(hk.source)}`
     return (
       <Box key={`${beat}-${hk.id}`} flexDirection="column" paddingLeft={4}>
+        <Text bold>{explainHook({ event: hk.event, matcher: hk.matcher, isNote: pedal?.kind === 'remind', isPedal: pedal !== null })}</Text>
         <Text color={mine ? 'claude' : undefined}>{cut(`↯ ${what}`, Math.max(40, width * 2))}</Text>
         <Text dimColor>{cut(`  ${where}`, Math.max(40, width * 2))}</Text>
+        {findings.filter(f => f.severity !== 'info' && f.itemIds.includes(hk.id)).map(f => (
+          <Text key={`${beat}-${hk.id}-${f.id}`} color={SEV_COLOR[f.severity]}>{`${SEV_MARK[f.severity]} ${f.title}`}</Text>
+        ))}
       </Box>
     )
   })
 }
 
-function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live, pedals: HookItem[], width: number, note?: string, playing: Record<string, SnapshotPlaying> = {}, here: string[] = [], help = false) {
+function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live, pedals: HookItem[], width: number, note?: string, playing: Record<string, SnapshotPlaying> = {}, here: string[] = [], help = false, findings: Snapshot['findings'] = [], extra: unknown = null) {
   const { Box, Text } = els
   const isNow = PHASE_BEAT[live.phase] === beat
   return (
@@ -1275,8 +1320,9 @@ function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live,
         {isNow ? <Text color="claude">◀ now</Text> : null}
       </Box>
       {beat === 'other' ? null : StepFacts(els, beat, here, help, 4)}
+      {extra}
       {note ? <Text dimColor>{`    ${note}`}</Text> : null}
-      {beat === 'tool' || pedals.length === 0 ? null : PedalRows(els, beat, pedals, width, playing)}
+      {beat === 'tool' || pedals.length === 0 ? null : PedalRows(els, beat, pedals, width, playing, findings)}
     </Box>
   )
 }
@@ -1297,6 +1343,7 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   const used = ACT_CLASSES.filter(c => tally[c] > 0).map(c => `${ACT_INFO[c].name} ${tally[c]}`)
   const here = (beat: StepBeat): string[] => (beat === 'tool' ? (used.length ? used : ['no tools used yet this session']) : hereParts(beat, setupOf(beat)))
   const lastAct = live.tool ? actClassOf(live.tool) : null
+  const gateRules = rulesOf(snap)
   const arrow = (key: string) => <Text key={key} dimColor>{'  ↓'}</Text>
   const lastTool = live.tool ? `Last: ${cut(`${live.tool} ${live.subject}`.trim(), Math.max(16, width - 14))}` : 'Read, edit, run a command, search…'
   // The drawn loop, on the surfaces that draw an Svg; the rows below stay for the details.
@@ -1329,27 +1376,28 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
             <Box key={`on-${beat}`} flexDirection="column" marginBottom={1}>
               <Text bold color={PHASE_BEAT[live.phase] === beat ? 'claude' : undefined}>{`${n} ${label}`}</Text>
               {StepFacts(els, beat as StepBeat, here(beat as StepBeat), help)}
+              {beat === 'before' ? Effects(els, 'gate-effects', gateRules, help ? 12 : 4) : null}
               {beat === 'tool' && lastAct ? <Text dimColor>{cut(`last: ${ACT_INFO[lastAct].name} · ${live.tool} ${live.subject}`.trim(), Math.max(40, width * 2))}</Text> : null}
-              {on(beat).length ? PedalRows(els, beat, on(beat), width, snap.playing) : null}
+              {on(beat).length ? PedalRows(els, beat, on(beat), width, snap.playing, snap.findings) : null}
             </Box>
           ))}
         </Box>
       ) : (
         <Box flexDirection="column" marginTop={1}>
-          {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing, here('start'), help), arrow('a0')] : null}
-          {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing, here('prompt'), help)}
+          {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing, here('start'), help, snap.findings), arrow('a0')] : null}
+          {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing, here('prompt'), help, snap.findings)}
           {arrow('a1')}
           <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
             <Text dimColor>Repeats for each tool Claude uses</Text>
-            {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing, here('before'), help)}
+            {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing, here('before'), help, snap.findings, Effects(els, 'gate-effects', gateRules, help ? 12 : 4, 4))}
             {arrow('a2')}
             {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width - 4, lastAct ? `${ACT_INFO[lastAct].name} · ${lastTool}` : lastTool, {}, here('tool'), help)}
             {arrow('a3')}
-            {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing, here('after'), help)}
+            {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing, here('after'), help, snap.findings)}
             <Text dimColor>{'  ↺ back to 2 for the next tool'}</Text>
           </Box>
           {arrow('a4')}
-          {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing, here('finish'), help)}
+          {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing, here('finish'), help, snap.findings)}
         </Box>
       )}
       {other.length ? (
@@ -1528,7 +1576,8 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
         <Text dimColor>Presets</Text>
         <Text bold={onNames.length > 0} dimColor={onNames.length === 0}>{onNames.length ? onNames.join(', ') : 'none'}</Text>
       </Box>
-      {help ? <Text dimColor>{`${modeInfo.name} is the mode your files start in. It ${modeInfo.text}. The mode you're in right now shows under the prompt, and you can switch it any time.`}</Text> : null}
+      <Text dimColor>{`When no rule matches, ${modeInfo.name} ${modeInfo.text}.`}</Text>
+      {help ? <Text dimColor>{`${modeInfo.name} is the mode your files start in. The mode you're in right now shows under the prompt, and you can switch it any time.`}</Text> : null}
     </Box>
   )
 
@@ -1569,6 +1618,9 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
             </Box>,
           ])}
       {hasSvg ? null : <Text dimColor>Top to bottom. The first match wins.</Text>}
+      <Box marginTop={1}>{SectionTitle(els, 'effects-title', 'What that means here')}</Box>
+      {all.gateHooks ? <Text>{`↯ ${plural(all.gateHooks, 'script')} can stop a tool before any rule is read. The Loop tab says what each one does.`}</Text> : null}
+      {Effects(els, 'overview-effects', rulesOf(snap), help ? 12 : 4)}
       {help ? <Text dimColor>Rules from every settings file are added together first, so a block in any file beats an allow in any other.</Text> : null}
     </Box>
   )
@@ -1653,6 +1705,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number, help: bool
           return (
             <Box key={item.id} flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text>{cut(`  ${item.rule}`, Math.max(20, width - 4))}</Text>
+              <Text dimColor>{(e => `${e.verb} ${e.target}`)(explainRule(item.rule))}</Text>
               {tag && tag.risk !== 'routine' && tag.risk !== 'safe' ? <Text color={tag.risk === 'never' ? 'error' : 'warning'}>[{ALLOW_TAG[tag.risk]}]</Text> : null}
               {canEdit && list === 'allow' ? <Button key={`drop-${item.id}`} label="Stop allowing" dimColor onPress={() => dropAllowRule($, item.id)} /> : null}
             </Box>
@@ -1679,6 +1732,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number, help: bool
           <Box key={item.id} flexDirection="column">
             <Box flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text>{`  ${hookLine(item)}`}</Text>
+              <Text dimColor>{(pd => explainHook({ event: item.event, matcher: item.matcher, isNote: pd?.kind === 'remind', isPedal: pd !== null }))(pedalOfHook({ event: item.event, matcher: item.matcher, handler: item.handler }))}</Text>
               {canEdit ? <Button key={`park-${item.id}`} label="Switch off" dimColor onPress={() => parkHook($, item.id, false)} /> : null}
             </Box>
             <Text dimColor>{cut(`    runs ${describeItem(item).split('→ ').slice(1).join('→ ')}`, Math.max(20, width))}</Text>
@@ -1741,12 +1795,11 @@ function CheckView(els: Els, $: $T, snap: Snapshot, help: boolean) {
     <Box flexDirection="column">
       {summary}
       {legend}
-      {help ? null : <Text dimColor>Press ? Explain for why each one matters.</Text>}
       {snap.findings.slice(0, 30).map(f => (
         <Box key={`f-${f.id}`} flexDirection="column" marginTop={1}>
           <Text color={SEV_COLOR[f.severity]} bold>{`${SEV_MARK[f.severity]} ${SEV_WORD[f.severity]}`}</Text>
           <Text bold>{f.title}</Text>
-          {help ? <Text dimColor>{f.detail.charAt(0).toUpperCase() + f.detail.slice(1)}</Text> : null}
+          <Text dimColor>{f.detail.charAt(0).toUpperCase() + f.detail.slice(1)}</Text>
           {f.fix?.kind === 'remove-rule' ? <Button key={`fix-${f.id}`} label="Stop allowing this rule" onPress={() => dropAllowRule($, f.fix!.itemId)} /> : null}
           {f.fix?.kind === 'park-hook' ? <Button key={`fix-${f.id}`} label="Switch this script off" onPress={() => parkHook($, f.fix!.itemId, false)} /> : null}
         </Box>
@@ -1949,8 +2002,9 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
                 {preview.length === 0 ? <Text dimColor>Nothing to add yet</Text> : null}
               </Box>
             )}
-            {help ? <Text dimColor>{profile.summary}</Text> : null}
-            {preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
+            <Text dimColor>{profile.summary}</Text>
+            {preview.length ? Effects(els, `fx-${profile.id}`, [...(patch.deny ?? []).map(rule => ({ list: 'deny' as const, rule })), ...(patch.ask ?? []).map(rule => ({ list: 'ask' as const, rule })), ...(patch.allow ?? []).map(rule => ({ list: 'allow' as const, rule }))], help ? 12 : 4) : null}
+            {help && preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
             <Box flexDirection="row" gap={1}>
               {on ? (
                 <Button key={`off-${profile.id}`} label={`Turn ${profile.name} off`} onPress={() => removeProfile($, profile.id, false)} />
