@@ -62,6 +62,8 @@ import { PEDAL_BEAT, checkName, checkPedal, describeHooksOp, invertHooksOp, loop
 import type { HooksOp, Pedal, PlayRecord } from './loop'
 import { loopAlt, loopSvg } from './loopsvg'
 import type { LoopPicture, PictureBeat } from './loopsvg'
+import { checksAlt, checksSvg, decideAlt, decideSvg, dialAlt, dialSvg, historyAlt, historySvg, setupAlt, setupSvg, stackAlt, stackSvg } from './pictures'
+import type { StackLayer } from './pictures'
 
 type $T = EngineInterface
 type Els = ElementTable
@@ -80,11 +82,19 @@ const draftAtom = atom({ plugin: 'loop-pedal', key: 'draft' } as const, null as 
 const activityAtom = atom({ plugin: 'loop-pedal', key: 'activity' } as const, [] as ActivityRow[], { shape: 'act-2' })
 const confirmAtom = atom({ plugin: 'loop-pedal', key: 'confirm' } as const, null as Pending | null)
 const noticeAtom = atom({ plugin: 'loop-pedal', key: 'notice' } as const, '')
+/** Whether the longer explanations are showing. Off by default: the board leads with pictures. */
+const helpAtom = atom({ plugin: 'loop-pedal', key: 'help' } as const, false)
 const mechanicAtom = atom({ plugin: 'loop-pedal', key: 'mechanic' } as const, { status: 'idle', question: '', answer: '' } as Mechanic)
 
 // Module variables: rebuilt at each reload, which is fine (they are caches).
 let paths: Paths | null = null
 let signature = ''
+/**
+ * Whether the surface being drawn for shows pictures. The terminal has no Svg,
+ * so it gets coloured rows instead. Set at the top of each pane draw, and read
+ * only by the views that draw builds, with no await in between.
+ */
+let drawsPictures = false
 
 type Paths = { root: string; projectRoot: string; home: string; files: Record<'user' | 'project' | 'local', string> }
 
@@ -1028,6 +1038,28 @@ const TAB_LEAD: Record<BoardTab, string> = {
   mechanic: "Ask a question about your setup. The helper reads this board and the history, with secrets hidden, and can't change anything.",
 }
 
+/** The few words every tab opens with. The full sentence in TAB_LEAD shows when Explain is on. */
+const TAB_SHORT: Record<BoardTab, string> = {
+  loop: "Claude's loop, and the pedals on each beat.",
+  home: 'Your setup at a glance.',
+  board: 'Every settings file, highest first.',
+  lint: 'Settings worth a second look.',
+  activity: 'What happened to each tool call.',
+  profiles: 'Ready-made rule sets for this project.',
+  mechanic: 'Ask about your setup.',
+}
+
+/** A picture where the surface draws one, in its own box so it scales to the panel. */
+function Picture(els: Els, key: string, source: string, alt: string) {
+  if (!drawsPictures || !('Svg' in els)) return null
+  const { Box, Svg } = els
+  return (
+    <Box key={key} flexDirection="column" marginTop={1}>
+      <Svg key={`${key}-svg`} source={source} alt={alt} />
+    </Box>
+  )
+}
+
 // Severity words for the To check tab.
 const SEV_WORD = { high: 'Risky', warn: 'Worth a look', info: 'For your information' } as const
 const SEV_COLOR = { high: 'error', warn: 'warning', info: 'suggestion' } as const
@@ -1083,11 +1115,11 @@ const PRESET_GUIDE: Record<string, { when: string; how: string; why: string }> =
 const sentence = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}.`
 
 const GOALS: readonly [string, BoardTab, string][] = [
-  ['Claude keeps getting stopped and you want to know why', 'mechanic', 'Ask why'],
-  ['Look for risky or broken settings', 'lint', 'To check'],
-  ['Stop approving the same command over and over', 'activity', 'History'],
-  ["Step away and keep Claude safe while you're gone", 'profiles', 'Presets'],
-  ['See or change every setting', 'board', 'Settings'],
+  ['Claude keeps getting stopped and you want to know why', 'mechanic', '? Why was Claude stopped'],
+  ['Look for risky or broken settings', 'lint', '▲ Find risky settings'],
+  ['Stop approving the same command over and over', 'activity', '↻ Stop repeat approvals'],
+  ["Step away and keep Claude safe while you're gone", 'profiles', '☾ Step away safely'],
+  ['See or change every setting', 'board', '⚙ See every setting'],
 ]
 
 const WORDS: readonly [string, string][] = [
@@ -1141,6 +1173,15 @@ function SectionTitle(els: Els, key: string, text: string) {
 // --- Loop -----------------------------------------------------------------------
 
 type LoopBeat = 'start' | 'prompt' | 'before' | 'tool' | 'after' | 'finish' | 'other'
+
+/** The beats that can hold pedals, as the drawn loop numbers them. */
+const LOOP_BEATS: readonly [LoopBeat, number, string][] = [
+  ['start', 0, 'When a session starts'],
+  ['prompt', 1, 'You send a message'],
+  ['before', 2, 'Before a tool runs'],
+  ['after', 4, 'After a tool runs'],
+  ['finish', 5, 'Claude finishes'],
+]
 
 /** Where a settings hook sits in the loop. */
 const BEAT_OF_EVENT: Record<string, LoopBeat> = {
@@ -1210,7 +1251,7 @@ function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live,
   )
 }
 
-function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, draft: Draft | null, width: number) {
+function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, draft: Draft | null, width: number, help: boolean) {
   const { Box, Text, Button } = els
   const hooks = itemsOf(snap).filter((i): i is HookItem => i.kind === 'hook')
   const on = (beat: LoopBeat) => hooks.filter(hk => (BEAT_OF_EVENT[hk.event] ?? 'other') === beat)
@@ -1218,7 +1259,7 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   const arrow = (key: string) => <Text key={key} dimColor>{'  ↓'}</Text>
   const lastTool = live.tool ? `Last: ${cut(`${live.tool} ${live.subject}`.trim(), Math.max(16, width - 14))}` : 'Read, edit, run a command, search…'
   // The drawn loop, on the surfaces that draw an Svg; the rows below stay for the details.
-  const Svg = 'Svg' in els ? els.Svg : null
+  const Svg = drawsPictures && 'Svg' in els ? els.Svg : null
   let picture = null
   if (Svg) {
     const beats: PictureBeat[] = ['start', 'prompt', 'before', 'after', 'finish']
@@ -1241,22 +1282,34 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
         <Text>{liveLine(live)}</Text>
       </Box>
       {picture}
-      <Box flexDirection="column" marginTop={1}>
-        {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing), arrow('a0')] : null}
-        {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing)}
-        {arrow('a1')}
-        <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
-          <Text dimColor>Repeats for each tool Claude uses</Text>
-          {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing)}
-          {arrow('a2')}
-          {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width - 4, lastTool)}
-          {arrow('a3')}
-          {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing)}
-          <Text dimColor>{'  ↺ back to 2 for the next tool'}</Text>
+      {picture ? (
+        <Box flexDirection="column" marginTop={1}>
+          {LOOP_BEATS.filter(([beat]) => on(beat).length > 0).map(([beat, n, label]) => (
+            <Box key={`on-${beat}`} flexDirection="column">
+              <Text bold color={PHASE_BEAT[live.phase] === beat ? 'claude' : undefined}>{`${n} ${label}`}</Text>
+              {PedalRows(els, beat, on(beat), width, snap.playing)}
+            </Box>
+          ))}
+          {hooks.length === 0 ? <Text dimColor>No pedals set yet.</Text> : null}
         </Box>
-        {arrow('a4')}
-        {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing)}
-      </Box>
+      ) : (
+        <Box flexDirection="column" marginTop={1}>
+          {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing), arrow('a0')] : null}
+          {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing)}
+          {arrow('a1')}
+          <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
+            <Text dimColor>Repeats for each tool Claude uses</Text>
+            {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing)}
+            {arrow('a2')}
+            {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width - 4, lastTool)}
+            {arrow('a3')}
+            {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing)}
+            <Text dimColor>{'  ↺ back to 2 for the next tool'}</Text>
+          </Box>
+          {arrow('a4')}
+          {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing)}
+        </Box>
+      )}
       {other.length ? (
         <Box flexDirection="column" marginTop={1}>
           {SectionTitle(els, 'other-title', 'Other moments')}
@@ -1269,11 +1322,11 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
         </Box>
       ) : null}
       {LoopsSection(els, $, snap, width)}
-      {RecordSection(els, $, rec, draft, width)}
+      {RecordSection(els, $, rec, draft, width, help)}
       <Box flexDirection="column" marginTop={1}>
-        <Text dimColor>{`${plural(hooks.length, 'pedal')} set across your settings files. Pedals are scripts (hooks) set to run on a beat; Loop Pedal shows where they're set, it can't see each one fire.`}</Text>
+        {help ? <Text dimColor>{`${plural(hooks.length, 'pedal')} set across your settings files. Pedals are scripts (hooks) set to run on a beat; Loop Pedal shows where they're set, it can't see each one fire.`}</Text> : null}
         <Box flexDirection="row" columnGap={1} flexWrap="wrap">
-          <Button key="go-wiring" label="See the wiring in Breadboard" onPress={() => goTo($, 'board')} />
+          <Button key="go-wiring" label="⚙ See the wiring" onPress={() => goTo($, 'board')} />
         </Box>
       </Box>
     </Box>
@@ -1285,7 +1338,7 @@ function LoopsSection(els: Els, $: $T, snap: Snapshot, width: number) {
   return (
     <Box key="loops" flexDirection="column" marginTop={1}>
       {SectionTitle(els, 'loops-title', 'Your loops')}
-      {snap.loops.length === 0 ? <Text dimColor>No loops yet. Record one below, or build one by hand.</Text> : null}
+      {snap.loops.length === 0 ? <Text dimColor>No loops yet.</Text> : null}
       {snap.loops.map(loop => {
         const on = snap.playing[loop.id]
         return (
@@ -1318,14 +1371,14 @@ function LoopsSection(els: Els, $: $T, snap: Snapshot, width: number) {
   )
 }
 
-function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, width: number) {
+function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, width: number, help: boolean) {
   const { Box, Text, Button, Input, Select } = els
   if (rec.on) {
     return (
       <Box key="record" flexDirection="column" marginTop={1}>
         {SectionTitle(els, 'record-title', 'Recording')}
         <Text color="claude">{`● ${plural(rec.steps.length, 'tool')} in ${plural(rec.turn, 'turn')} so far`}</Text>
-        <Text dimColor>Work with Claude as usual. Loop Pedal notes which commands ran, and when.</Text>
+        {help ? <Text dimColor>Work with Claude as usual. Loop Pedal notes which commands ran, and when.</Text> : null}
         <Box flexDirection="row" columnGap={1}>
           <Button key="rec-stop" label="■ Stop recording" onPress={() => stopRecording($)} />
         </Box>
@@ -1338,7 +1391,7 @@ function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, wid
     return (
       <Box key="record" flexDirection="column" marginTop={1}>
         {SectionTitle(els, 'draft-title', 'New loop')}
-        {draft.pedals.length === 0 ? <Text dimColor>No pedals yet. Add one below.</Text> : <Text dimColor>Press Keep on each pedal you want. Only kept pedals are saved.</Text>}
+        {draft.pedals.length === 0 ? <Text dimColor>No pedals yet. Add one below.</Text> : <Text dimColor>Only kept pedals are saved.</Text>}
         {draft.skipped ? <Text dimColor>{`${plural(draft.skipped, 'command')} from the recording ${draft.skipped === 1 ? 'was' : 'were'} left out: risky, or not plain words.`}</Text> : null}
         {draft.pedals.map((x, i) => (
           <Box key={`draft-${i}`} flexDirection="column">
@@ -1346,13 +1399,13 @@ function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, wid
               <Text color={x.keep ? 'success' : undefined} dimColor={!x.keep}>{cut(`${x.keep ? '✓' : '○'} ${pedalText(x.pedal as Pedal)}`, Math.max(40, width * 2))}</Text>
               <Button key={`draft-keep-${i}`} label={x.keep ? 'Kept' : 'Keep'} dimColor={x.keep} onPress={() => toggleKeep($, i)} />
             </Box>
-            <Text dimColor>{`  ${x.reason}`}</Text>
+            {help ? <Text dimColor>{`  ${x.reason}`}</Text> : null}
           </Box>
         ))}
         <Box flexDirection="column" marginTop={1}>
           <Select key="draft-kind" label="Add a pedal" options={ADD_KINDS.map(k => ({ value: k.value, label: k.label }))} value={kind.value} onSelect={value => void setDraftKind($, value)} />
           <Input key="draft-add" placeholder={kind.placeholder} submitLabel="Add" onSubmit={value => void addDraftPedal($, value)} />
-          <Text dimColor>Commands are plain words, like npm run lint or make test, and can be chained with &&. Risky commands are refused.</Text>
+          {help ? <Text dimColor>Commands are plain words, like npm run lint or make test, and can be chained with &&. Risky commands are refused.</Text> : <Text dimColor>Plain words only. Risky commands are refused.</Text>}
         </Box>
         <Box flexDirection="column" marginTop={1}>
           <Input key="draft-name" placeholder="Name this loop, e.g. Ship it" submitLabel={`Save loop (${kept} kept)`} onSubmit={value => void saveDraft($, value)} />
@@ -1366,7 +1419,7 @@ function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, wid
   return (
     <Box key="record" flexDirection="column" marginTop={1}>
       {SectionTitle(els, 'record-title', 'Record a loop')}
-      <Text dimColor>Press Record, work with Claude as usual, then press Stop. Loop Pedal turns the commands that ran into pedals you can keep. Nothing is written to your settings until you press Play.</Text>
+      {help ? <Text dimColor>Press Record, work with Claude as usual, then press Stop. Loop Pedal turns the commands that ran into pedals you can keep. Nothing is written to your settings until you press Play.</Text> : <Text dimColor>● Record → work → ■ Stop → keep pedals → ▶ Play</Text>}
       <Box flexDirection="row" columnGap={1} flexWrap="wrap">
         <Button key="rec-start" label="● Record" onPress={() => startRecording($)} />
         <Button key="draft-new" label="Build one by hand" dimColor onPress={() => newDraft($)} />
@@ -1377,8 +1430,9 @@ function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, wid
 
 // --- Overview (Breadboard) ------------------------------------------------------
 
-function StartView(els: Els, $: $T, snap: Snapshot) {
+function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
   const { Box, Text, Button } = els
+  const hasSvg = drawsPictures && 'Svg' in els
   const layers = snap.layers as Layer[]
   const all = setupCounts(layers)
   const mode = startingMode(layers)
@@ -1386,29 +1440,49 @@ function StartView(els: Els, $: $T, snap: Snapshot) {
   const toCheck = snap.findings.filter(f => f.severity !== 'info').length
   const onNames = Object.keys(snap.profiles).map(id => PROFILES.find(p => p.id === id)?.name ?? id)
 
-  // 1. Right now: the setup in five numbers.
+  // 1. Right now: the setup as four numbers. Tiles where a picture is drawn, one coloured row in the terminal.
+  const setup = { allow: all.allow, ask: all.ask, deny: all.deny, scripts: all.hooks, toCheck }
   const now = (
-    <Box key="now" flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} marginTop={1}>
-      <Text bold>Right now, in this project</Text>
-      <Text color="success">{`✓ ${plural(all.allow, 'rule')} ${all.allow === 1 ? 'lets' : 'let'} Claude act without asking`}</Text>
-      <Text color="warning">{`? ${plural(all.ask, 'rule')} ${all.ask === 1 ? 'makes' : 'make'} Claude ask you first`}</Text>
-      <Text color="error">{`✕ ${plural(all.deny, 'rule')} ${all.deny === 1 ? 'blocks' : 'block'} Claude outright`}</Text>
-      <Text>{`↯ ${plural(all.hooks, 'script')} ${all.hooks === 1 ? 'runs' : 'run'} on events (hooks)`}</Text>
-      <Text>{`Mode your files start in: ${modeInfo.name}, which ${modeInfo.text}`}</Text>
-      <Text dimColor>The mode you're in right now shows under the prompt, and you can switch it any time.</Text>
-      <Text dimColor>{onNames.length ? `Presets on: ${onNames.join(', ')}` : 'No presets on'}</Text>
-      {toCheck ? (
-        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
-          <Text color="warning">{`▲ ${plural(toCheck, 'thing')} to check`}</Text>
-          <Button key="go-check" label="Show me" onPress={() => goTo($, 'lint')} />
-        </Box>
+    <Box key="now" flexDirection="column" marginTop={1}>
+      {hasSvg ? (
+        Picture(els, 'setup-picture', setupSvg(setup), setupAlt(setup))
       ) : (
-        <Text color="success">Nothing risky found</Text>
+        <Box flexDirection="row" columnGap={2} flexWrap="wrap">
+          <Text color="success" bold>{`✓ ${all.allow} allowed`}</Text>
+          <Text color="warning" bold>{`? ${all.ask} ask first`}</Text>
+          <Text color="error" bold>{`✕ ${all.deny} blocked`}</Text>
+          <Text bold>{`↯ ${plural(all.hooks, 'script')}`}</Text>
+        </Box>
       )}
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        {!hasSvg && toCheck ? <Text color="warning">{`▲ ${toCheck} to check`}</Text> : null}
+        {!hasSvg && !toCheck ? <Text color="success">✓ Nothing risky found</Text> : null}
+        {toCheck ? <Button key="go-check" label="Show me" onPress={() => goTo($, 'lint')} /> : null}
+      </Box>
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Text dimColor>Mode</Text>
+        <Text bold>{modeInfo.name}</Text>
+        <Text dimColor>·</Text>
+        <Text dimColor>Presets</Text>
+        <Text bold={onNames.length > 0} dimColor={onNames.length === 0}>{onNames.length ? onNames.join(', ') : 'none'}</Text>
+      </Box>
+      {help ? <Text dimColor>{`${modeInfo.name} is the mode your files start in. It ${modeInfo.text}. The mode you're in right now shows under the prompt, and you can switch it any time.`}</Text> : null}
     </Box>
   )
 
-  // 2. How one action gets decided: the real order Claude Code checks in.
+  // 2. What do you want to do? One button each.
+  const goals = (
+    <Box key="goals" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'goals-title', 'Go to')}
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        {GOALS.map(([, id, label]) => (
+          <Button key={`go-${id}`} label={label} onPress={() => goTo($, id)} />
+        ))}
+      </Box>
+    </Box>
+  )
+
+  // 3. How one action gets decided: the real order Claude Code checks in.
   const steps: [string, string, string, string, string][] = [
     ['↯', 'claude', `Scripts that run before a tool (hooks) · ${all.gateHooks}`, 'Any one of them can stop the action.', 'step-hooks'],
     ['✕', 'error', `Blocked list (deny) · ${all.deny}`, 'A match stops it. Nothing below can undo that.', 'step-deny'],
@@ -1416,65 +1490,59 @@ function StartView(els: Els, $: $T, snap: Snapshot) {
     ['✓', 'success', `Allowed list (allow) · ${all.allow}`, 'A match runs it without asking.', 'step-allow'],
     ['○', 'subtle', 'Nothing matched', `The mode you're in decides. ${modeInfo.name}, the one your files start in, ${modeInfo.text}.`, 'step-mode'],
   ]
+  const decide = { gates: all.gateHooks, deny: all.deny, ask: all.ask, allow: all.allow }
   const flow = (
     <Box key="flow" flexDirection="column" marginTop={1}>
-      {SectionTitle(els, 'flow-title', 'How Claude Code decides on one action')}
-      <Text dimColor>Checked top to bottom. The first answer wins.</Text>
-      <Text dimColor>Claude wants to run a tool</Text>
-      {steps.flatMap(([mark, color, title, effect, key], i) => [
-        <Text key={`${key}-arrow`} dimColor>{'  ↓'}</Text>,
-        <Box key={key} flexDirection="row" gap={1}>
-          <Text color={color} bold>{`${i + 1} ${mark}`}</Text>
-          <Box flexDirection="column" flexShrink={1}>
-            <Text bold>{title}</Text>
-            <Text dimColor>{effect}</Text>
-          </Box>
-        </Box>,
-      ])}
-      <Text dimColor>Rules from every settings file are added together first, so a block in any file beats an allow in any other.</Text>
+      {SectionTitle(els, 'flow-title', 'How one action is decided')}
+      {Picture(els, 'decide-picture', decideSvg(decide), decideAlt(decide))}
+      {hasSvg && !help
+        ? null
+        : steps.flatMap(([mark, color, title, effect, key], i) => [
+            <Box key={key} flexDirection="row" gap={1}>
+              <Text color={color} bold>{`${i + 1} ${mark}`}</Text>
+              <Box flexDirection="column" flexShrink={1}>
+                <Text bold>{title}</Text>
+                {help ? <Text dimColor>{effect}</Text> : null}
+              </Box>
+            </Box>,
+          ])}
+      {hasSvg ? null : <Text dimColor>Top to bottom. The first match wins.</Text>}
+      {help ? <Text dimColor>Rules from every settings file are added together first, so a block in any file beats an allow in any other.</Text> : null}
     </Box>
   )
 
-  // 3. Which file wins, for one-value settings.
+  // 4. Which file wins, for one-value settings.
+  const stack: StackLayer[] = SOURCES.map(src => {
+    const layer = snap.layers.find(l => l.source === src)
+    const c = layer ? setupCounts(layers, src) : null
+    return { state: !layer ? 'off' : layer.isBroken ? 'broken' : 'on', isLocked: !EDITABLE.has(src), rules: c ? c.allow + c.ask + c.deny : 0, scripts: c?.hooks ?? 0, settings: c?.settings ?? 0 }
+  })
   const ladder = (
     <Box key="ladder" flexDirection="column" marginTop={1}>
       {SectionTitle(els, 'ladder-title', 'Which file wins')}
-      <Text dimColor>Rules and scripts add up across files. A one-value setting, such as the model, comes from the highest file that sets it:</Text>
-      {SOURCES.map((src, i) => {
-        const layer = snap.layers.find(l => l.source === src)
-        const c = layer ? setupCounts(layers, src) : null
-        const rules = c ? c.allow + c.ask + c.deny : 0
-        const what = !layer ? 'not in use' : layer.isBroken ? 'broken: not valid JSON, so skipped' : [rules && plural(rules, 'rule'), c!.hooks && plural(c!.hooks, 'script'), c!.settings && plural(c!.settings, 'setting')].filter(Boolean).join(' · ') || 'empty'
-        return (
-          <Box key={`rank-${src}`} flexDirection="row" gap={1}>
-            <Text color={layer ? 'claude' : undefined} dimColor={!layer} bold>{String(i + 1)}</Text>
-            <Box flexDirection="column" flexShrink={1}>
-              <Text dimColor={!layer}>{`${plainName(src)}${EDITABLE.has(src) ? '' : ' (locked)'}`}</Text>
-              <Text dimColor color={layer?.isBroken ? 'error' : undefined}>{what}</Text>
-            </Box>
-          </Box>
-        )
-      })}
+      {help ? <Text dimColor>Rules and scripts add up across files. A one-value setting, such as the model, comes from the highest file that sets it.</Text> : null}
+      {Picture(els, 'stack-picture', stackSvg(stack), stackAlt(stack))}
+      {hasSvg
+        ? null
+        : SOURCES.map((src, i) => {
+            const layer = snap.layers.find(l => l.source === src)
+            const c = stack[i]!
+            const what = c.state === 'off' ? 'not in use' : c.state === 'broken' ? 'broken: not valid JSON, so skipped' : [c.rules && plural(c.rules, 'rule'), c.scripts && plural(c.scripts, 'script'), c.settings && plural(c.settings, 'setting')].filter(Boolean).join(' · ') || 'empty'
+            return (
+              <Box key={`rank-${src}`} flexDirection="row" gap={1}>
+                <Text color={layer ? 'claude' : undefined} dimColor={!layer} bold>{String(i + 1)}</Text>
+                <Box flexDirection="column" flexShrink={1}>
+                  <Text dimColor={!layer}>{`${plainName(src)}${EDITABLE.has(src) ? '' : ' (locked)'}`}</Text>
+                  <Text dimColor color={layer?.isBroken ? 'error' : undefined}>{what}</Text>
+                </Box>
+              </Box>
+            )
+          })}
     </Box>
   )
 
-  // 4. What do you want to do?
-  const goals = (
-    <Box key="goals" flexDirection="column" marginTop={1}>
-      {SectionTitle(els, 'goals-title', 'What do you want to do?')}
-      {GOALS.map(([goal, id, label]) => (
-        <Box key={`goal-${id}`} flexDirection="row" columnGap={1} flexWrap="wrap">
-          <Box flexShrink={1}>
-            <Text>{goal}</Text>
-          </Box>
-          <Button key={`go-${id}`} label={label} onPress={() => goTo($, id)} />
-        </Box>
-      ))}
-    </Box>
-  )
-
-  // 5. The words.
-  const words = (
+  // 5. The words, only when asked for.
+  const words = help ? (
     <Box key="words" flexDirection="column" marginTop={1}>
       {SectionTitle(els, 'words-title', 'Words used here')}
       {WORDS.map(([word, meaning]) => (
@@ -1484,14 +1552,14 @@ function StartView(els: Els, $: $T, snap: Snapshot) {
         </Box>
       ))}
     </Box>
-  )
+  ) : null
 
   return (
     <Box flexDirection="column">
       {now}
+      {goals}
       {flow}
       {ladder}
-      {goals}
       {words}
     </Box>
   )
@@ -1505,7 +1573,7 @@ function hookLine(item: HookItem): string {
   return `${when} (${item.event})${which}`
 }
 
-function SettingsView(els: Els, $: $T, snap: Snapshot, width: number) {
+function SettingsView(els: Els, $: $T, snap: Snapshot, width: number, help: boolean) {
   const { Box, Text, Button } = els
   const items = itemsOf(snap)
   const sections = SOURCES.flatMap((src, rank) => {
@@ -1539,7 +1607,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number) {
           <Text bold>{plainName(src)}</Text>
           {EDITABLE.has(src) ? null : <Text dimColor>(locked)</Text>}
         </Box>
-        <Text dimColor>{SOURCE_ROLE[src]}</Text>
+        {help ? <Text dimColor>{SOURCE_ROLE[src]}</Text> : null}
         {layer.path ? <Text dimColor>{cut(layer.path, width)}</Text> : null}
         {layer.isBroken ? <Text color="error">This file isn't valid JSON, so Claude Code skips it. Fix it in an editor; Breadboard won't change it.</Text> : null}
         {mine.length === 0 && !layer.isBroken ? <Text dimColor>  Nothing set here.</Text> : null}
@@ -1568,7 +1636,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number) {
       {snap.parked.length > 0 ? (
         <Box flexDirection="column" marginTop={1}>
           <Text bold>Switched off by Breadboard</Text>
-          <Text dimColor>Breadboard took these scripts out of your settings and kept a copy, so you can put each one back.</Text>
+          {help ? <Text dimColor>Breadboard took these scripts out of your settings and kept a copy, so you can put each one back.</Text> : null}
           {snap.parked.map((ph, i) => (
             <Box key={`parked-${i}`} flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text dimColor>{cut(`  ↯ ${hookText(ph)}`, Math.max(20, width - 4))}</Text>
@@ -1583,9 +1651,21 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number) {
 
 // --- To check -----------------------------------------------------------------
 
-function CheckView(els: Els, $: $T, snap: Snapshot) {
+function CheckView(els: Els, $: $T, snap: Snapshot, help: boolean) {
   const { Box, Text, Button } = els
-  const legend = (
+  const hasSvg = drawsPictures && 'Svg' in els
+  const n = { high: 0, warn: 0, info: 0 }
+  for (const f of snap.findings) n[f.severity] += 1
+  const summary = hasSvg ? (
+    Picture(els, 'checks-picture', checksSvg(n), checksAlt(n))
+  ) : (
+    <Box key="checks-row" flexDirection="row" columnGap={2} flexWrap="wrap" marginTop={1}>
+      {(['high', 'warn', 'info'] as const).map(sev => (
+        <Text key={`n-${sev}`} color={SEV_COLOR[sev]} bold>{`${SEV_MARK[sev]} ${n[sev]} ${SEV_WORD[sev].toLowerCase()}`}</Text>
+      ))}
+    </Box>
+  )
+  const legend = !help ? null : (
     <Box key="legend" flexDirection="column" marginTop={1}>
       <Text color={SEV_COLOR.high}>{`${SEV_MARK.high} ${SEV_WORD.high}: could let something harmful through`}</Text>
       <Text color={SEV_COLOR.warn}>{`${SEV_MARK.warn} ${SEV_WORD.warn}: probably not what you meant`}</Text>
@@ -1597,6 +1677,7 @@ function CheckView(els: Els, $: $T, snap: Snapshot) {
   }
   return (
     <Box flexDirection="column">
+      {summary}
       {legend}
       {snap.findings.slice(0, 30).map(f => (
         <Box key={`f-${f.id}`} flexDirection="column" marginTop={1}>
@@ -1621,13 +1702,36 @@ function decidedBy(r: ActivityRow): string {
   return 'no rule matched, so the mode decided'
 }
 
-function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width: number) {
+function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width: number, help: boolean) {
   const { Box, Text, Button } = els
-  const rows = [...acts].reverse().slice(0, 25)
+  const rows = [...acts].reverse().slice(0, help ? 25 : 10)
+  const tally = { allow: 0, ask: 0, deny: 0 }
+  for (const r of acts) if (r.decision in tally) tally[r.decision] += 1
+  const pic = { ran: tally.allow, asked: tally.ask, blocked: tally.deny, recent: acts.map(r => r.decision) }
+  const total = acts.length
+  const BAR = 24
+  const seg = (k: 'allow' | 'ask' | 'deny') => (total ? Math.max(tally[k] ? 1 : 0, Math.round((BAR * tally[k]) / total)) : 0)
   return (
     <Box flexDirection="column">
       <Box marginTop={1}>{SectionTitle(els, 'history-title', 'This session')}</Box>
+      {drawsPictures && 'Svg' in els ? (
+        Picture(els, 'history-picture', historySvg(pic), historyAlt(pic))
+      ) : (
+        <Box key="history-bar" flexDirection="column">
+          {total ? (
+            <Box flexDirection="row">
+              {(['allow', 'ask', 'deny'] as const).map(k => (seg(k) ? <Text key={`bar-${k}`} color={LIST_COLOR[k]}>{'█'.repeat(seg(k))}</Text> : null))}
+            </Box>
+          ) : null}
+          <Box flexDirection="row" columnGap={2} flexWrap="wrap">
+            {(['allow', 'ask', 'deny'] as const).map(k => (
+              <Text key={`tally-${k}`} color={LIST_COLOR[k]} bold>{`${LIST_MARK[k]} ${tally[k]} ${OUTCOME_WORD[k].toLowerCase()}`}</Text>
+            ))}
+          </Box>
+        </Box>
+      )}
       {rows.length === 0 ? <Text dimColor>Nothing yet.</Text> : null}
+      {!help && acts.length > rows.length ? <Text dimColor>{`Latest ${rows.length} of ${acts.length}`}</Text> : null}
       {rows.map((r, i) => {
         const answer = r.outcome === 'ran' ? ' · you said yes' : r.outcome === 'refused' ? ' · you said no' : ''
         return (
@@ -1645,10 +1749,10 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
       <Box flexDirection="column" marginTop={1}>
         {SectionTitle(els, 'friction-title', 'You keep saying yes to these')}
         {snap.suggestions.length === 0 ? (
-          <Text dimColor>None yet. Once you approve the same kind of command 3 or more times, and never refuse it, it shows up here. Risky commands never do.</Text>
-        ) : (
+          <Text dimColor>{help ? 'None yet. Once you approve the same kind of command 3 or more times, and never refuse it, it shows up here. Risky commands never do.' : 'None yet. Shows up after 3 yeses.'}</Text>
+        ) : help ? (
           <Text dimColor>Allow one here and Claude stops asking for it in this project. You see the exact rule before anything changes.</Text>
-        )}
+        ) : null}
         {snap.suggestions.map(s => (
           <Box key={`s-${s.prefix}`} flexDirection="row" columnGap={1} flexWrap="wrap">
             <Text>{cut(`  ${s.prefix} — you said yes ${s.approved}×`, Math.max(20, width - 4))}</Text>
@@ -1663,7 +1767,7 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
 
 // --- Presets ------------------------------------------------------------------
 
-function PhoneBox(els: Els, $: $T, snap: Snapshot) {
+function PhoneBox(els: Els, $: $T, snap: Snapshot, help: boolean) {
   const { Box, Text, Button } = els
   const rows = (['remoteControlAtStartup', 'inputNeededNotifEnabled'] as const).map(key => {
     const { value, source } = effective(snap.layers as Layer[], key)
@@ -1687,13 +1791,13 @@ function PhoneBox(els: Els, $: $T, snap: Snapshot) {
   return (
     <Box flexDirection="column" marginTop={1}>
       <Text bold>Your phone (Remote Control)</Text>
-      <Text dimColor>Remote Control lets you watch and answer this session from the Claude app on your phone.</Text>
+      {help ? <Text dimColor>Remote Control lets you watch and answer this session from the Claude app on your phone.</Text> : null}
       <Box flexDirection="row" columnGap={1} flexWrap="wrap">
         <Text>Connect this session now</Text>
         <Button key="phone-connect" label="Connect my phone" onPress={() => connectPhone($, false)} />
       </Box>
       {rows}
-      <Text dimColor>In the Desktop app, auto-connect has its own switch: Settings, then Code, then "Connect new sessions to Remote Control".</Text>
+      {help ? <Text dimColor>In the Desktop app, auto-connect has its own switch: Settings, then Code, then "Connect new sessions to Remote Control".</Text> : null}
     </Box>
   )
 }
@@ -1708,9 +1812,24 @@ function changeText(id: string, patch: { allow?: string[]; ask?: string[]; deny?
   return `Adds ${parts.join(' and ')} to this project's private settings file (settings.local.json).`
 }
 
-function PresetsView(els: Els, $: $T, snap: Snapshot, width: number) {
+function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boolean) {
   const { Box, Text, Button } = els
-  const chooser = (
+  const state = (id: string) => (snap.profiles[id] ? 'on' : 'off') as 'on' | 'off'
+  const dial = { careful: state('careful'), away: state('away'), sprint: state('sprint') }
+  const pin = (id: 'careful' | 'away' | 'sprint', name: string) => <Text key={`pin-${id}`} bold={dial[id] === 'on'} dimColor={dial[id] === 'off'} color={dial[id] === 'on' ? (id === 'sprint' ? 'success' : 'warning') : undefined}>{`${dial[id] === 'on' ? '●' : '○'} ${name}`}</Text>
+  const scale = drawsPictures && 'Svg' in els ? (
+    Picture(els, 'dial-picture', dialSvg(dial), dialAlt(dial))
+  ) : (
+    <Box key="dial-row" flexDirection="row" columnGap={1} flexWrap="wrap" marginTop={1}>
+      <Text dimColor>asks more ◀</Text>
+      {pin('careful', 'Careful')}
+      {pin('away', 'Away')}
+      <Text dimColor>┼</Text>
+      {pin('sprint', 'Sprint')}
+      <Text dimColor>▶ asks less</Text>
+    </Box>
+  )
+  const chooser = !help ? null : (
     <Box key="chooser" flexDirection="column" marginTop={1}>
       {SectionTitle(els, 'chooser-title', 'Which one fits?')}
       {PROFILES.map(profile => (
@@ -1726,6 +1845,7 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number) {
   )
   return (
     <Box flexDirection="column">
+      {scale}
       {chooser}
       {PROFILES.map(profile => {
         const on = snap.profiles[profile.id]
@@ -1739,9 +1859,18 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number) {
               {on && on.missing?.length ? <Text color="error">● on, {on.missing.length} rule(s) missing</Text> : on ? <Text color="success">● on</Text> : <Text dimColor>off</Text>}
             </Box>
             {guide ? <Text>{`Use it when ${guide.when}.`}</Text> : null}
-            {guide ? <Text>{`Claude asks you ${guide.how}. ${guide.why}`}</Text> : null}
-            <Text>{`What it changes: ${changeText(profile.id, patch)}`}</Text>
-            <Text dimColor>{profile.summary}</Text>
+            {help && guide ? <Text>{`Claude asks you ${guide.how}. ${guide.why}`}</Text> : null}
+            {help ? (
+              <Text>{`What it changes: ${changeText(profile.id, patch)}`}</Text>
+            ) : (
+              <Box flexDirection="row" columnGap={2} flexWrap="wrap">
+                {patch.ask?.length ? <Text color="warning" bold>{`? +${patch.ask.length} ask first`}</Text> : null}
+                {patch.deny?.length ? <Text color="error" bold>{`✕ +${patch.deny.length} blocked`}</Text> : null}
+                {patch.allow?.length ? <Text color="success" bold>{`✓ +${patch.allow.length} allowed`}</Text> : null}
+                {preview.length === 0 ? <Text dimColor>Nothing to add yet</Text> : null}
+              </Box>
+            )}
+            {help ? <Text dimColor>{profile.summary}</Text> : null}
             {preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
             <Box flexDirection="row" gap={1}>
               {on ? (
@@ -1750,11 +1879,11 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number) {
                 <Button key={`on-${profile.id}`} label={`Apply ${profile.name}`} onPress={() => applyProfile($, profile.id, null)} />
               )}
             </Box>
-            {profile.id === 'away' ? PhoneBox(els, $, snap) : null}
+            {profile.id === 'away' ? PhoneBox(els, $, snap, help) : null}
           </Box>
         )
       })}
-      <Text dimColor>{cut(`File: ${snap.root}/.claude/settings.local.json`, Math.max(40, width * 2))}</Text>
+      {help ? <Text dimColor>{cut(`File: ${snap.root}/.claude/settings.local.json`, Math.max(40, width * 2))}</Text> : null}
     </Box>
   )
 }
@@ -1981,17 +2110,19 @@ export const register: Register = on => {
     const live = await read($, liveAtom)
     const rec = await read($, recordingAtom)
     const draft = await read($, draftAtom)
+    const help = await read($, helpAtom)
 
     if (!snap) return <Text dimColor>Reading your settings…</Text>
 
+    drawsPictures = e.surface !== 'terminal'
     const body =
-      tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width)
-      : tab === 'board' ? SettingsView(els, $, snap, width)
-      : tab === 'lint' ? CheckView(els, $, snap)
-      : tab === 'activity' ? HistoryView(els, $, snap, acts, width)
-      : tab === 'profiles' ? PresetsView(els, $, snap, width)
+      tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width, help)
+      : tab === 'board' ? SettingsView(els, $, snap, width, help)
+      : tab === 'lint' ? CheckView(els, $, snap, help)
+      : tab === 'activity' ? HistoryView(els, $, snap, acts, width, help)
+      : tab === 'profiles' ? PresetsView(els, $, snap, width, help)
       : tab === 'mechanic' ? AskView(els, $, mech, acts)
-      : StartView(els, $, snap)
+      : StartView(els, $, snap, help)
 
     return (
       <Box flexDirection="column">
@@ -1999,8 +2130,9 @@ export const register: Register = on => {
           <Text bold color="claude">Loop Pedal</Text>
           <Button key="refresh" label="Refresh" dimColor onPress={() => refresh($, true)} />
           <Button key="undo" label="Undo last change" dimColor onPress={() => pressUndo($)} />
+          <Button key="help" label={help ? '? Hide explanations' : '? Explain'} dimColor={!help} onPress={() => update($, helpAtom, v => !v)} />
         </Box>
-        <Text dimColor>{cut(snap.root, width)}</Text>
+        {help ? <Text dimColor>{cut(snap.root, width)}</Text> : null}
         {TabBar(els, $, tab, snap, acts)}
         {pending ? (
           <Box flexDirection="column" borderStyle="round" borderColor="warning" paddingX={1}>
@@ -2014,7 +2146,7 @@ export const register: Register = on => {
           <Text dimColor>{notice}</Text>
         ) : null}
         <Box marginTop={1}>
-          <Text dimColor>{TAB_LEAD[tab]}</Text>
+          <Text dimColor>{help ? TAB_LEAD[tab] : TAB_SHORT[tab]}</Text>
         </Box>
         {body}
       </Box>

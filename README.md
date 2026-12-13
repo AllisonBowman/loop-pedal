@@ -6,12 +6,28 @@ Claude works in a loop: you send a message, then for each tool it uses there's a
 
 ![icon](.claude-plugin/icon.png)
 
+## Pictures first
+
+Every tab leads with a drawing, and the sentences wait behind **? Explain**. In the Desktop app, VS Code and the phone apps the drawings are pictures; the terminal gets short coloured rows that say the same thing.
+
+![The loop, the setup tiles, the decision ladder, the file stack, the history strip and the preset dial](docs/pictures.png)
+
+| Tab | Its picture |
+|---|---|
+| Loop | The ring, with the beat Claude is on lit up. Under it, only the beats that hold pedals. |
+| Overview | Four tiles (run without asking, ask first, blocked, scripts), the ladder one action goes down, and the stack of settings files with the winner on top. |
+| To check | Three counters: Risky, Worth a look, For your info. |
+| History | One bar for how calls went, and a strip of the last 40 in order: a disc ran, a diamond asked you, a square was blocked. |
+| Presets | A dial from "Claude asks more" to "asks less", with a pin for each preset. |
+
+A picture only ever holds fixed words and whole numbers, so nothing in a settings file can change one. Rules, commands and confirmations are still shown as exact text.
+
 ## What it does
 
 | Where | What you get |
 |---|---|
 | **Line above the prompt** | Loop Pedal, the beat Claude is on, ● when recording, ▶ the loops playing, how many things there are to check, and an **Open** button. |
-| **Loop** (opens first) | The loop as a picture: 1 You send a message, then 2 Before a tool runs, 3 The tool runs and 4 After a tool runs (repeating for each tool), then 5 Claude finishes. In the Desktop app, VS Code and the phone apps it's a drawn ring with each beat's pedal count and the tools used so far; the terminal draws it in text. Under it, every hook from every settings file sits on its beat, with where it comes from. While Claude works, the beat it's on lights up. |
+| **Loop** (opens first) | The loop as a picture: 1 You send a message, then 2 Before a tool runs, 3 The tool runs and 4 After a tool runs (repeating for each tool), then 5 Claude finishes. In the Desktop app, VS Code and the phone apps it's a drawn ring with each beat's pedal count and the tools used so far; the terminal draws it in text. Under the ring, each beat that holds pedals lists them, with where each comes from. While Claude works, the beat it's on lights up. |
 | **Your loops** | Saved loops, each a short list of pedals. **Play** writes them into this project's private settings file (asks first, naming every command). **Stop** takes out only what that loop wrote. |
 | **Record a loop** | Press **Record**, work with Claude, press **Stop recording**. Commands that ran (say `npm run lint` after Claude edited files) become suggested pedals. Keep the ones you want, name the loop, save. Or build one by hand. |
 | **Breadboard** | The settings board behind the loop: Overview, Settings, To check, History and Presets (see below). |
@@ -28,7 +44,7 @@ Commands are plain words joined by `&&` (no quotes, pipes, redirects or `$`), an
 
 ### Breadboard
 
-Everything says what it does in plain words, with the real term once in brackets, and the exact rule text beside it.
+Everything says what it does in plain words, with the real term once in brackets, and the exact rule text beside it. Press **? Explain** on any tab for the longer explanations and the glossary.
 
 | Tab | What you get |
 |---|---|
@@ -97,7 +113,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/register.tsx` is the mod: the board, the observers and the edits.
+`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
 
 ## License
 

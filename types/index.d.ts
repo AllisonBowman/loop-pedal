@@ -105,6 +105,8 @@ declare module 'claude-code' {
       confirm: Pending | null
       notice: string
       mechanic: Mechanic
+      /** Whether the longer explanations are showing. */
+      help: boolean
     }
   }
 }

@@ -456,22 +456,51 @@ test("Breadboard's Overview: the setup in numbers, how one action is decided, an
   machine(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
-  for (const surface of ['terminal', 'desktop'] as const) {
+  // The terminal says it in short coloured rows.
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  await term.press({ key: 'tab-breadboard' })
+  expect(await term.find({ type: 'Svg' })).toBeUndefined()
+  expect(await term.find({ type: 'Text', text: /^✓ 2 allowed$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^✕ 0 blocked$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^↯ 2 scripts$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^Manual$/ })).toBeDefined()
+  // The decision order is the real one: hooks, then deny, then ask, then allow, then the mode.
+  const steps = await term.findAll({ type: 'Text', text: /^(Scripts that run before a tool|Blocked list|Ask-first list|Allowed list|Nothing matched)/ })
+  expect(steps.map(s => s.text?.split(' ')[0])).toEqual(['Scripts', 'Blocked', 'Ask-first', 'Allowed', 'Nothing'])
+  expect(await term.find({ type: 'Text', text: /^Scripts that run before a tool \(hooks\) · 2$/ })).toBeDefined()
+  // Which file wins: the files in use say what they hold; the rest say so.
+  expect(await term.find({ type: 'Text', text: /^Your organization \(locked\)$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^2 rules · 1 script$/ })).toBeDefined()
+  // The long explanations wait behind Explain.
+  expect(await term.find({ type: 'Text', text: /^Script on an event \(hook\)$/ })).toBeUndefined()
+  expect(await term.find({ type: 'Text', text: /^Your setup at a glance\.$/ })).toBeDefined()
+  await term.press({ key: 'help' })
+  expect(await term.find({ type: 'Text', text: /^Script on an event \(hook\)$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^Manual is the mode your files start in\. It asks before/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^What your setup lets Claude do/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^A match stops it\. Nothing below can undo that\.$/ })).toBeDefined()
+  await term.press({ key: 'help' })
+  await term.unmount()
+
+  // Where pictures are drawn, three of them say the same thing and the sentences go.
+  for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...NARROW, surface })
     await ui.press({ key: 'tab-breadboard' })
-    expect(await ui.find({ type: 'Text', text: /^Right now, in this project$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^✓ 2 rules let Claude act without asking$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^✕ 0 rules block Claude outright$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^↯ 2 scripts run on events \(hooks\)$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^Mode your files start in: Manual, which asks before/ })).toBeDefined()
-    // The decision order is the real one: hooks, then deny, then ask, then allow, then the mode.
-    const steps = await ui.findAll({ type: 'Text', text: /^(Scripts that run before a tool|Blocked list|Ask-first list|Allowed list|Nothing matched)/ })
-    expect(steps.map(s => s.text?.split(' ')[0])).toEqual(['Scripts', 'Blocked', 'Ask-first', 'Allowed', 'Nothing'])
-    expect(await ui.find({ type: 'Text', text: /^Scripts that run before a tool \(hooks\) · 2$/ })).toBeDefined()
-    // Which file wins: the files in use say what they hold; the rest say so.
-    expect(await ui.find({ type: 'Text', text: /^Your organization \(locked\)$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^2 rules · 1 script$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^Script on an event \(hook\)$/ })).toBeDefined()
+    const pics = await ui.findAll({ type: 'Svg' })
+    expect(pics.length).toBe(3)
+    const [setup, decide, stack] = pics.map(x => String(x.props.source))
+    expect(setup).toContain('run without')
+    expect(setup).toContain('2 things to check')
+    expect(decide).toContain('Scripts (hooks)')
+    expect(decide.indexOf('Blocked (deny)')).toBeLessThan(decide.indexOf('Ask first (ask)'))
+    expect(decide.indexOf('Ask first (ask)')).toBeLessThan(decide.indexOf('Allowed (allow)'))
+    expect(stack).toContain('2 rules · 1 script')
+    expect(stack).toContain('not in use')
+    expect(String(pics[0]?.props.alt)).toMatch(/^Your setup: 2 rules run without asking, 0 rules ask you first, 0 rules blocked, 2 scripts on events/)
+    expect(String(pics[1]?.props.alt)).toMatch(/1 scripts that run before a tool \(2\) can stop it; 2 the blocked list \(0\) stops it/)
+    expect(String(pics[2]?.props.alt)).toMatch(/^Which file wins, highest first: 1 Your organization \(locked\): /)
+    expect(await ui.find({ type: 'Text', text: /^Blocked list/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^Manual$/ })).toBeDefined()
     await ui.unmount()
   }
 })
@@ -490,11 +519,20 @@ test('every goal on Start opens the tab that does it, and every tab draws in a n
   for (const [tab, text] of Object.entries(lead)) {
     await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-home' })
     await ui.press({ key: `go-${tab}` })
+    // A few words by default; the whole sentence once Explain is on.
+    expect(await ui.find({ type: 'Text', text })).toBeUndefined()
+    await ui.press({ key: 'help' })
     expect(await ui.find({ type: 'Text', text })).toBeDefined()
+    await ui.press({ key: 'help' })
   }
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-home' })
   await ui.press({ key: 'go-check' })
+  const checks = await ui.find({ type: 'Svg' })
+  expect(String(checks?.props.alt)).toBe('To check: 2 risky, 0 worth a look, 3 for your information.')
+  expect(await ui.find({ type: 'Text', text: /^■ Risky: could let something harmful through$/ })).toBeUndefined()
+  await ui.press({ key: 'help' })
   expect(await ui.find({ type: 'Text', text: /^■ Risky: could let something harmful through$/ })).toBeDefined()
+  await ui.press({ key: 'help' })
   await ui.unmount()
 
   const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
@@ -502,7 +540,13 @@ test('every goal on Start opens the tab that does it, and every tab draws in a n
   for (const tab of ['home', 'board', 'lint', 'activity', 'profiles']) {
     await term.press({ key: `tab-${tab}` })
     expect(await term.find({ type: 'Button', key: `tab-${tab}` })).toBeDefined()
+    expect(await term.find({ type: 'Svg' })).toBeUndefined()
   }
+  // Without pictures, the terminal counts in coloured rows.
+  await term.press({ key: 'tab-lint' })
+  expect(await term.find({ type: 'Text', text: /^■ 2 risky$/ })).toBeDefined()
+  await term.press({ key: 'tab-profiles' })
+  expect(await term.find({ type: 'Text', text: /^○ Careful$/ })).toBeDefined()
   await term.press({ key: 'tab-mechanic' })
   await term.press({ key: 'tab-loop' })
   expect(await term.find({ type: 'Text', text: /^You send a message$/ })).toBeDefined()
@@ -514,8 +558,17 @@ test('Presets says when to use each one and what it changes, with the exact rule
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount({ ...NARROW, surface: 'desktop' })
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' })
-  expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeDefined()
+  // The dial shows which way each preset moves Claude, and which are on.
+  const dial = await ui.find({ type: 'Svg' })
+  expect(String(dial?.props.alt)).toMatch(/Careful \(off\) and Away \(off\) make Claude ask more; Sprint \(off\) makes it ask less\.$/)
   expect(await ui.find({ type: 'Text', text: /^Use it when you're stepping away/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\? \+\d+ ask first$/ })).toBeDefined()
+  // The exact rules stay in view either way.
+  expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
+  await ui.press({ key: 'on-careful' })
+  expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).toMatch(/Careful \(on\) and Away \(off\)/)
+  await ui.press({ key: 'help' })
+  expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Claude asks you less often\. It allows only commands you already approved/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^What it changes: Adds \d+ ask-first rules and \d+ blocking rules to this project's private settings file/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
@@ -529,7 +582,46 @@ test('History explains itself before anything has happened', async ($, on) => {
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-activity' })
   expect(await ui.find({ type: 'Text', text: /^This session$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^You keep saying yes to these$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^✓ 0 ran$/ })).toBeDefined()
   await ui.unmount()
+
+  const desk = await $.ui.mount({ ...NARROW, surface: 'desktop' })
+  const pic = await desk.find({ type: 'Svg' })
+  expect(String(pic?.props.alt)).toBe('This session: 0 tool calls ran, 0 asked you first, 0 blocked.')
+  expect(String(pic?.props.source)).toContain('No tool calls yet this session')
+  await desk.unmount()
+})
+
+test('no picture carries anything a settings file, a command or a loop name says', async ($, on) => {
+  const m = machine(on)
+  const evil = '</text><script>x</script>'
+  m.edit(LOCAL, () => ({
+    permissions: { allow: [`Bash(echo ${evil})`], deny: [`Read(${evil})`], defaultMode: evil },
+    hooks: { PreToolUse: [{ matcher: evil, hooks: [{ type: 'command', command: `echo "${evil}"` }] }] },
+    model: evil,
+  }))
+  on('tool.check', () => ({ decision: 'ask', rule: `Bash(${evil})`, reason: evil }))
+  on('tool.call', () => ({ result: { stdout: evil } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: `echo "${evil}"` })
+
+  for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...NARROW, surface })
+    let seen = 0
+    for (const keys of [['tab-loop'], ['tab-breadboard', 'tab-home'], ['tab-lint'], ['tab-activity'], ['tab-profiles'], ['help'], ['tab-home'], ['tab-activity']]) {
+      for (const key of keys) await ui.press({ key })
+      for (const pic of await ui.findAll({ type: 'Svg' })) {
+        seen += 1
+        const source = String(pic.props.source)
+        expect(source.startsWith('<svg ')).toBe(true)
+        expect(source.length).toBeLessThan(131072)
+        for (const bad of ['<script', 'script>', 'echo', '/work', 'Bash', 'Read(']) expect(source).not.toContain(bad)
+      }
+    }
+    expect(seen).toBeGreaterThanOrEqual(8)
+    await ui.press({ key: 'help' })
+    await ui.unmount()
+  }
 })
 
 test('the Loop tab opens first: every hook sits on its beat, and the live beat follows Claude', async ($, on) => {
@@ -540,8 +632,16 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...NARROW, surface })
-    expect(await ui.find({ type: 'Text', text: /^You send a message$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^Repeats for each tool Claude uses$/ })).toBeDefined()
+    if (surface === 'terminal') {
+      expect(await ui.find({ type: 'Text', text: /^You send a message$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^Repeats for each tool Claude uses$/ })).toBeDefined()
+    } else {
+      // The ring is the diagram; under it, only the beats that hold pedals.
+      expect(await ui.find({ type: 'Svg' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^Repeats for each tool Claude uses$/ })).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: /^2 Before a tool runs$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^1 You send a message$/ })).toBeUndefined()
+    }
     // Both PreToolUse hooks (user and shared project) are pedals on beat 2, with where they come from.
     const pedals = await ui.findAll({ type: 'Text', text: /^↯ / })
     expect(pedals.map(p => p.text)).toEqual(['↯ ${CLAUDE_PROJECT_DIR}/.claude/hooks/tonight.sh', '↯ ~/.claude/hooks/last-week-guard.sh'])
@@ -556,7 +656,7 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
   expect(await ui.find({ type: 'Text', text: /^Bash git status finished · 1 tool so far this turn$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^◀ now$/ })).toBeDefined()
   await ui.press({ key: 'go-wiring' })
-  expect(await ui.find({ type: 'Text', text: /^Every settings file Claude Code reads/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Every settings file, highest first\.$/ })).toBeDefined()
   await ui.unmount()
 })
 
