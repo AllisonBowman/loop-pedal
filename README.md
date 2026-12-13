@@ -26,6 +26,34 @@ Claude works in a loop: you send a message, then for each tool it uses there's a
 
 Commands are plain words joined by `&&` (no quotes, pipes, redirects or `$`), and anything the risk classifier rates risky is refused. A pedal can never send Claude back to work by failing: every command ends in `|| exit 1`, never exit 2. See [HOOKS-NOTES.md](HOOKS-NOTES.md) for the hook facts behind these choices.
 
+### The mailbox loop
+
+Leave a brief in a folder; the next Claude session picks it up, and when Claude finishes, its answer is filed next to the brief. Two hooks ship with the plugin and do nothing until a project opts in:
+
+| Beat | Hook | What it does |
+|---|---|---|
+| When a session starts (`SessionStart`, fresh start or `/clear`) | `mailbox.mjs check` | Claims the oldest open brief and prints it, framed as a request from your mailbox, so Claude reads it as context. A resumed or compacted session gets a one-line reminder of its own brief instead of a new one. |
+| When Claude finishes (`Stop`) | `mailbox.mjs reply` | Writes Claude's last message as `done/<brief>.reply.md` and moves the brief into `done/`. Later turns in the same session rewrite the reply, so it holds the latest answer. |
+
+Turn it on for a project with `.claude/loop-pedal-mailbox.json`:
+
+```json
+{ "folder": "~/Mailbox/to-code" }
+```
+
+A brief is any `.md` file in that folder with a plain name (letters, digits, spaces, `._-`). Names sort oldest first, so `2026-12-13 0800 - duet - topic.md` works as is. The folder can be a synced one (iCloud, Google Drive for desktop, Dropbox) if the briefs are plain `.md` files.
+
+```
+to-code/
+  2026-12-13 0800 - duet - topic.md          open
+  2026-12-13 0800 - duet - topic.claim.json  claimed by a session
+  done/
+    2026-12-12 1600 - duet - other.md         finished
+    2026-12-12 1600 - duet - other.reply.md   Claude's reply
+```
+
+The mailbox hooks always exit 0: they never block a prompt, never keep Claude from stopping and never send Claude back to work. They need `node` on your PATH and run on macOS and Linux. The Loop tab reads settings files only, so it does not draw these two yet. See [SAFETY.md](SAFETY.md), rule 14.
+
 ### Breadboard
 
 Everything says what it does in plain words, with the real term once in brackets, and the exact rule text beside it.
@@ -97,7 +125,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/register.tsx` is the mod: the board, the observers and the edits.
+`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/register.tsx` is the mod: the board, the observers and the edits. `mailbox/mailbox.mjs` is the mailbox loop, plain Node with no dependencies; its tests run with `node --test tests/mailbox.test.mjs`.
 
 ## License
 

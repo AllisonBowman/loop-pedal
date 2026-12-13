@@ -1,4 +1,4 @@
 {
-  "description": "Breadboard: a pane showing every settings layer, a passive tool.check observer, and profile edits with undo.",
+  "description": "Loop Pedal: the loop and its pedals, Breadboard (every settings layer, profile edits with undo) and a passive tool.check observer.",
   "modules": ["./register.tsx"]
 }

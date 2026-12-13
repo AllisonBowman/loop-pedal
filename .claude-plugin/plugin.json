@@ -1,7 +1,7 @@
 {
   "name": "loop-pedal",
-  "version": "0.4.0",
-  "description": "Loop Pedal: see the loop Claude runs on every message, with the pedals (hooks) set on each beat, live. Record a loop, keep the pedals you want, play it back. Breadboard, the settings board, sits behind it.",
+  "version": "0.5.0",
+  "description": "Loop Pedal: see the loop Claude runs on every message, with the pedals (hooks) set on each beat, live. Record a loop, keep the pedals you want, play it back. The mailbox loop hands Claude briefs left in a folder and files its replies. Breadboard, the settings board, sits behind it.",
   "author": {
     "name": "Allison Bowman"
   },
@@ -11,9 +11,11 @@
     "workflow",
     "settings",
     "permissions",
-    "safety"
+    "safety",
+    "mailbox"
   ],
   "types": "./types/index.d.ts",
+  "hooks": "./mailbox/hooks.json",
   "license": "MIT",
   "icon": "./.claude-plugin/icon.png"
 }
