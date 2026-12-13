@@ -33,3 +33,9 @@ Source: Anthropic's hooks reference, https://code.claude.com/docs/en/hooks (read
 - "The `command` string is passed to a shell: `sh -c` on macOS and Linux, Git Bash on Windows, or PowerShell when Git Bash isn't installed." Pedal commands are limited to plain words joined by `&&`, so they mean the same in sh, Git Bash and PowerShell 7.
 - "When an event fires, its matching hooks run in parallel." Two pedals on one beat don't run in order.
 - "Handlers run in the current directory with Claude Code's environment."
+
+## Mailbox loop
+
+- SessionStart input carries `source` (`startup`, `resume`, `clear`, `compact`, `fork`); the mailbox claims a new brief only on `startup` and `clear`.
+- Stop input carries `last_assistant_message` and `stop_hook_active`. The reply is taken from `last_assistant_message`, not the transcript file, because the Stop hook can fire before the final message is written there. A Stop that is itself a stop-hook continuation is skipped.
+- Plugin hooks named by `plugin.json`'s `hooks` field load alongside `hooks/hooks.json`, which holds the mod. `${CLAUDE_PLUGIN_ROOT}` points at the installed plugin, so the command survives updates.

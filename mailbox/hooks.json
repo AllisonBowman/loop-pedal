@@ -1,0 +1,11 @@
+{
+  "description": "Loop Pedal mailbox: at session start, hand Claude the oldest open brief from the project's mailbox folder; when Claude finishes, save its last message as the reply and mark the brief done. Off unless .claude/loop-pedal-mailbox.json names a folder.",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/mailbox/mailbox.mjs\" check", "timeout": 10 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/mailbox/mailbox.mjs\" reply", "timeout": 10 } ] }
+    ]
+  }
+}
