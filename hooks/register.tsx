@@ -1679,11 +1679,12 @@ function CheckView(els: Els, $: $T, snap: Snapshot, help: boolean) {
     <Box flexDirection="column">
       {summary}
       {legend}
+      {help ? null : <Text dimColor>Press ? Explain for why each one matters.</Text>}
       {snap.findings.slice(0, 30).map(f => (
         <Box key={`f-${f.id}`} flexDirection="column" marginTop={1}>
           <Text color={SEV_COLOR[f.severity]} bold>{`${SEV_MARK[f.severity]} ${SEV_WORD[f.severity]}`}</Text>
           <Text bold>{f.title}</Text>
-          <Text dimColor>{f.detail.charAt(0).toUpperCase() + f.detail.slice(1)}</Text>
+          {help ? <Text dimColor>{f.detail.charAt(0).toUpperCase() + f.detail.slice(1)}</Text> : null}
           {f.fix?.kind === 'remove-rule' ? <Button key={`fix-${f.id}`} label="Stop allowing this rule" onPress={() => dropAllowRule($, f.fix!.itemId)} /> : null}
           {f.fix?.kind === 'park-hook' ? <Button key={`fix-${f.id}`} label="Switch this script off" onPress={() => parkHook($, f.fix!.itemId, false)} /> : null}
         </Box>
@@ -1883,7 +1884,7 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
           </Box>
         )
       })}
-      {help ? <Text dimColor>{cut(`File: ${snap.root}/.claude/settings.local.json`, Math.max(40, width * 2))}</Text> : null}
+      <Text dimColor>{cut(`File: ${snap.root}/.claude/settings.local.json`, Math.max(40, width * 2))}</Text>
     </Box>
   )
 }
@@ -2132,7 +2133,7 @@ export const register: Register = on => {
           <Button key="undo" label="Undo last change" dimColor onPress={() => pressUndo($)} />
           <Button key="help" label={help ? '? Hide explanations' : '? Explain'} dimColor={!help} onPress={() => update($, helpAtom, v => !v)} />
         </Box>
-        {help ? <Text dimColor>{cut(snap.root, width)}</Text> : null}
+        <Text dimColor>{cut(snap.root, width)}</Text>
         {TabBar(els, $, tab, snap, acts)}
         {pending ? (
           <Box flexDirection="column" borderStyle="round" borderColor="warning" paddingX={1}>
