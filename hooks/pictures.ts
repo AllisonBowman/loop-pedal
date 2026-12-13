@@ -7,6 +7,9 @@
 // settings file says can change a drawing or reach inside it. Every state is
 // carried by a shape or a word as well as a colour.
 
+import { ACT_CLASSES, ACT_INFO } from './ontology'
+import type { ActTally } from './ontology'
+
 const W = 340
 
 const STYLE = `
@@ -337,4 +340,30 @@ export function dialSvg(p: DialPicture): string {
 
 export function dialAlt(p: DialPicture): string {
   return `Presets on a scale from Claude asks more to asks less: Careful (${p.careful}) and Away (${p.away}) make Claude ask more; Sprint (${p.sprint}) makes it ask less.`
+}
+
+// --- History: what kind of action each tool call was -------------------------------
+
+/** One bar per act class that was used, in the ontology's own order. */
+export function actsSvg(t: ActTally): string {
+  const rows = ACT_CLASSES.map(c => [ACT_INFO[c].name, int(t[c])] as const).filter(([, n]) => n > 0)
+  const max = rows.reduce((a, [, n]) => Math.max(a, n), 0)
+  const parts: string[] = []
+  const lx = 12
+  const bx = 92
+  const bw = W - bx - 44
+  if (rows.length === 0) parts.push(`<text class="s" x="${W / 2}" y="30" text-anchor="middle">No actions yet this session</text>`)
+  rows.forEach(([name, n], i) => {
+    const y = 14 + i * 22
+    parts.push(`<text class="t" x="${lx}" y="${y + 12}">${name}</text>`)
+    parts.push(`<rect class="track" x="${bx}" y="${y + 2}" width="${bw}" height="12" rx="6"/>`)
+    parts.push(`<rect class="brand" x="${bx}" y="${y + 2}" width="${Math.max(12, r1((bw * n) / max))}" height="12" rx="6"/>`)
+    parts.push(`<text class="num" x="${W - 12}" y="${y + 13}" text-anchor="end">${n}</text>`)
+  })
+  return doc(Math.max(1, rows.length) * 22 + (rows.length ? 22 : 30), parts)
+}
+
+export function actsAlt(t: ActTally): string {
+  const rows = ACT_CLASSES.filter(c => int(t[c]) > 0).map(c => `${ACT_INFO[c].name} ${int(t[c])}`)
+  return rows.length ? `Actions this session by class: ${rows.join(', ')}.` : 'No actions yet this session.'
 }

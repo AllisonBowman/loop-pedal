@@ -640,8 +640,25 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
       expect(await ui.find({ type: 'Svg' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /^Repeats for each tool Claude uses$/ })).toBeUndefined()
       expect(await ui.find({ type: 'Text', text: /^2 Before a tool runs$/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /^1 You send a message$/ })).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: /^3 The tool runs$/ })).toBeDefined()
+      // The ring names each step's class on the step itself.
+      const ring = String((await ui.find({ type: 'Svg' }))?.props.source)
+      for (const cls of ['RECEIVE', 'GATE', 'ACT', 'CHECK', 'HAND BACK']) expect(ring).toContain(`>${cls}<`)
     }
+    // Every step says which class it is, and what it does in this project.
+    const classes = (await ui.findAll({ type: 'Text', text: /^(Prepare|Receive|Gate|Act|Check|Hand back)$/ })).map(t => t.text)
+    expect(classes).toEqual(['Receive', 'Gate', 'Act', 'Check', 'Hand back'])
+    expect(await ui.find({ type: 'Text', text: /^2 scripts can stop it · 0 blocked · 0 ask first · 2 allowed$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^goes straight to Claude$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^no tools used yet this session$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^straight back to you$/ })).toBeDefined()
+    // Explain adds what the class means and what a script there can do.
+    expect(await ui.find({ type: 'Text', text: /^A script here can stop the tool\. This is the only step that can\.$/ })).toBeUndefined()
+    await ui.press({ key: 'help' })
+    expect(await ui.find({ type: 'Text', text: /^A script here can stop the tool\. This is the only step that can\.$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Kinds of step$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Kinds of action \(inside Act\)$/ })).toBeDefined()
+    await ui.press({ key: 'help' })
     // Both PreToolUse hooks (user and shared project) are pedals on beat 2, with where they come from.
     const pedals = await ui.findAll({ type: 'Text', text: /^↯ / })
     expect(pedals.map(p => p.text)).toEqual(['↯ ${CLAUDE_PROJECT_DIR}/.claude/hooks/tonight.sh', '↯ ~/.claude/hooks/last-week-guard.sh'])
@@ -655,6 +672,8 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
   const ui = await $.ui.mount({ ...NARROW, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^Bash git status finished · 1 tool so far this turn$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^◀ now$/ })).toBeDefined()
+  // The Act step now says what kind of action Claude has taken: Bash is a Run.
+  expect(await ui.find({ type: 'Text', text: /^Run 1$/ })).toBeDefined()
   await ui.press({ key: 'go-wiring' })
   expect(await ui.find({ type: 'Text', text: /^Every settings file, highest first\.$/ })).toBeDefined()
   await ui.unmount()

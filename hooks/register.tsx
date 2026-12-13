@@ -62,7 +62,9 @@ import { PEDAL_BEAT, checkName, checkPedal, describeHooksOp, invertHooksOp, loop
 import type { HooksOp, Pedal, PlayRecord } from './loop'
 import { loopAlt, loopSvg } from './loopsvg'
 import type { LoopPicture, PictureBeat } from './loopsvg'
-import { checksAlt, checksSvg, decideAlt, decideSvg, dialAlt, dialSvg, historyAlt, historySvg, setupAlt, setupSvg, stackAlt, stackSvg } from './pictures'
+import { ACT_CLASSES, ACT_INFO, STEP_CLASS, STEP_CLASSES, STEP_INFO, actClassOf, hereParts, tallyActs } from './ontology'
+import type { BeatSetup, StepBeat, StepClass } from './ontology'
+import { actsAlt, actsSvg, checksAlt, checksSvg, decideAlt, decideSvg, dialAlt, dialSvg, historyAlt, historySvg, setupAlt, setupSvg, stackAlt, stackSvg } from './pictures'
 import type { StackLayer } from './pictures'
 
 type $T = EngineInterface
@@ -1179,6 +1181,7 @@ const LOOP_BEATS: readonly [LoopBeat, number, string][] = [
   ['start', 0, 'When a session starts'],
   ['prompt', 1, 'You send a message'],
   ['before', 2, 'Before a tool runs'],
+  ['tool', 3, 'The tool runs'],
   ['after', 4, 'After a tool runs'],
   ['finish', 5, 'Claude finishes'],
 ]
@@ -1219,6 +1222,32 @@ function loopOf(hk: HookItem, playing: Record<string, SnapshotPlaying>): { pedal
   return null
 }
 
+/** Theme colour for each step class, so the same class looks the same everywhere. */
+const CLASS_COLOR: Record<StepClass, string | undefined> = { prepare: 'suggestion', receive: 'suggestion', gate: 'warning', act: 'claude', check: 'success', handback: 'suggestion' }
+
+/** The class a step belongs to, and what the step does here: the two lines under every step's name. */
+function StepFacts(els: Els, beat: StepBeat, here: string[], help: boolean, indent = 0) {
+  const { Box, Text } = els
+  const cls = STEP_CLASS[beat]
+  const info = STEP_INFO[cls]
+  return (
+    <Box key={`facts-${beat}`} flexDirection="column" paddingLeft={indent}>
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Text dimColor>class</Text>
+        <Text bold color={CLASS_COLOR[cls]}>{info.name}</Text>
+      </Box>
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Text dimColor>here</Text>
+        <Box flexShrink={1}>
+          <Text>{here.join(' · ')}</Text>
+        </Box>
+      </Box>
+      {help ? <Text dimColor>{info.does}</Text> : null}
+      {help ? <Text dimColor>{info.scripts}</Text> : null}
+    </Box>
+  )
+}
+
 function PedalRows(els: Els, beat: string, pedals: HookItem[], width: number, playing: Record<string, SnapshotPlaying> = {}) {
   const { Box, Text } = els
   if (pedals.length === 0) return [<Text key={`${beat}-none`} dimColor>{'    no pedals'}</Text>]
@@ -1235,7 +1264,7 @@ function PedalRows(els: Els, beat: string, pedals: HookItem[], width: number, pl
   })
 }
 
-function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live, pedals: HookItem[], width: number, note?: string, playing: Record<string, SnapshotPlaying> = {}) {
+function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live, pedals: HookItem[], width: number, note?: string, playing: Record<string, SnapshotPlaying> = {}, here: string[] = [], help = false) {
   const { Box, Text } = els
   const isNow = PHASE_BEAT[live.phase] === beat
   return (
@@ -1245,17 +1274,29 @@ function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live,
         <Text bold color={isNow ? 'claude' : undefined}>{label}</Text>
         {isNow ? <Text color="claude">◀ now</Text> : null}
       </Box>
+      {beat === 'other' ? null : StepFacts(els, beat, here, help, 4)}
       {note ? <Text dimColor>{`    ${note}`}</Text> : null}
-      {beat === 'tool' ? null : PedalRows(els, beat, pedals, width, playing)}
+      {beat === 'tool' || pedals.length === 0 ? null : PedalRows(els, beat, pedals, width, playing)}
     </Box>
   )
 }
 
-function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, draft: Draft | null, width: number, help: boolean) {
+function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, draft: Draft | null, width: number, help: boolean, acts: ActivityRow[]) {
   const { Box, Text, Button } = els
   const hooks = itemsOf(snap).filter((i): i is HookItem => i.kind === 'hook')
   const on = (beat: LoopBeat) => hooks.filter(hk => (BEAT_OF_EVENT[hk.event] ?? 'other') === beat)
   const other = on('other')
+  // What each step does here: built from this project's own rules and scripts.
+  const rules = setupCounts(snap.layers as Layer[])
+  const isNote = (hk: HookItem) => pedalOfHook({ event: hk.event, matcher: hk.matcher, handler: hk.handler })?.kind === 'remind'
+  const setupOf = (beat: LoopBeat): BeatSetup => {
+    const hs = on(beat)
+    return { scripts: hs.length, notes: hs.filter(isNote).length, editOnly: hs.filter(hk => hk.matcher === PEDAL_BEAT['after-edit'].matcher).length, deny: rules.deny, ask: rules.ask, allow: rules.allow }
+  }
+  const tally = tallyActs(acts.map(r => r.tool))
+  const used = ACT_CLASSES.filter(c => tally[c] > 0).map(c => `${ACT_INFO[c].name} ${tally[c]}`)
+  const here = (beat: StepBeat): string[] => (beat === 'tool' ? (used.length ? used : ['no tools used yet this session']) : hereParts(beat, setupOf(beat)))
+  const lastAct = live.tool ? actClassOf(live.tool) : null
   const arrow = (key: string) => <Text key={key} dimColor>{'  ↓'}</Text>
   const lastTool = live.tool ? `Last: ${cut(`${live.tool} ${live.subject}`.trim(), Math.max(16, width - 14))}` : 'Read, edit, run a command, search…'
   // The drawn loop, on the surfaces that draw an Svg; the rows below stay for the details.
@@ -1263,7 +1304,7 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   let picture = null
   if (Svg) {
     const beats: PictureBeat[] = ['start', 'prompt', 'before', 'after', 'finish']
-    const pic: LoopPicture = { now: PHASE_BEAT[live.phase] as PictureBeat | null, counts: {}, looped: {}, laps: live.laps }
+    const pic: LoopPicture = { now: PHASE_BEAT[live.phase] as PictureBeat | null, counts: {}, looped: {}, laps: live.laps, act: lastAct }
     for (const b of beats) {
       const hs = on(b)
       pic.counts[b] = hs.length
@@ -1284,30 +1325,31 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
       {picture}
       {picture ? (
         <Box flexDirection="column" marginTop={1}>
-          {LOOP_BEATS.filter(([beat]) => on(beat).length > 0).map(([beat, n, label]) => (
-            <Box key={`on-${beat}`} flexDirection="column">
+          {LOOP_BEATS.filter(([beat]) => beat !== 'start' || on(beat).length > 0).map(([beat, n, label]) => (
+            <Box key={`on-${beat}`} flexDirection="column" marginBottom={1}>
               <Text bold color={PHASE_BEAT[live.phase] === beat ? 'claude' : undefined}>{`${n} ${label}`}</Text>
-              {PedalRows(els, beat, on(beat), width, snap.playing)}
+              {StepFacts(els, beat as StepBeat, here(beat as StepBeat), help)}
+              {beat === 'tool' && lastAct ? <Text dimColor>{cut(`last: ${ACT_INFO[lastAct].name} · ${live.tool} ${live.subject}`.trim(), Math.max(40, width * 2))}</Text> : null}
+              {on(beat).length ? PedalRows(els, beat, on(beat), width, snap.playing) : null}
             </Box>
           ))}
-          {hooks.length === 0 ? <Text dimColor>No pedals set yet.</Text> : null}
         </Box>
       ) : (
         <Box flexDirection="column" marginTop={1}>
-          {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing), arrow('a0')] : null}
-          {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing)}
+          {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing, here('start'), help), arrow('a0')] : null}
+          {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing, here('prompt'), help)}
           {arrow('a1')}
           <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
             <Text dimColor>Repeats for each tool Claude uses</Text>
-            {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing)}
+            {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing, here('before'), help)}
             {arrow('a2')}
-            {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width - 4, lastTool)}
+            {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width - 4, lastAct ? `${ACT_INFO[lastAct].name} · ${lastTool}` : lastTool, {}, here('tool'), help)}
             {arrow('a3')}
-            {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing)}
+            {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing, here('after'), help)}
             <Text dimColor>{'  ↺ back to 2 for the next tool'}</Text>
           </Box>
           {arrow('a4')}
-          {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing)}
+          {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing, here('finish'), help)}
         </Box>
       )}
       {other.length ? (
@@ -1317,6 +1359,26 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
             <Box key={`other-${hk.id}`} flexDirection="column">
               <Text>{`  ${EVENT_WORD[hk.event] ?? hk.event} (${hk.event})`}</Text>
               {PedalRows(els, `other-${hk.event}`, [hk], width)}
+            </Box>
+          ))}
+        </Box>
+      ) : null}
+      {help ? (
+        <Box key="classes" flexDirection="column" marginTop={1}>
+          {SectionTitle(els, 'classes-title', 'Kinds of step')}
+          {STEP_CLASSES.map(c => (
+            <Box key={`class-${c}`} flexDirection="column">
+              <Text bold color={CLASS_COLOR[c]}>{STEP_INFO[c].name}</Text>
+              <Text dimColor>{STEP_INFO[c].does}</Text>
+            </Box>
+          ))}
+          <Box marginTop={1}>{SectionTitle(els, 'acts-title', 'Kinds of action (inside Act)')}</Box>
+          {ACT_CLASSES.map(c => (
+            <Box key={`act-${c}`} flexDirection="row" columnGap={1} flexWrap="wrap">
+              <Text bold>{ACT_INFO[c].name}</Text>
+              <Box flexShrink={1}>
+                <Text dimColor>{ACT_INFO[c].does}</Text>
+              </Box>
             </Box>
           ))}
         </Box>
@@ -1493,7 +1555,7 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
   const decide = { gates: all.gateHooks, deny: all.deny, ask: all.ask, allow: all.allow }
   const flow = (
     <Box key="flow" flexDirection="column" marginTop={1}>
-      {SectionTitle(els, 'flow-title', 'How one action is decided')}
+      {SectionTitle(els, 'flow-title', 'How one action is decided (the Gate step)')}
       {Picture(els, 'decide-picture', decideSvg(decide), decideAlt(decide))}
       {hasSvg && !help
         ? null
@@ -1710,6 +1772,7 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
   for (const r of acts) if (r.decision in tally) tally[r.decision] += 1
   const pic = { ran: tally.allow, asked: tally.ask, blocked: tally.deny, recent: acts.map(r => r.decision) }
   const total = acts.length
+  const actTally = tallyActs(acts.map(r => r.tool))
   const BAR = 24
   const seg = (k: 'allow' | 'ask' | 'deny') => (total ? Math.max(tally[k] ? 1 : 0, Math.round((BAR * tally[k]) / total)) : 0)
   return (
@@ -1731,6 +1794,20 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
           </Box>
         </Box>
       )}
+      {total ? (
+        <Box key="acts" flexDirection="column" marginTop={1}>
+          {SectionTitle(els, 'acts-title', 'By kind of action')}
+          {drawsPictures && 'Svg' in els ? (
+            Picture(els, 'acts-picture', actsSvg(actTally), actsAlt(actTally))
+          ) : (
+            <Box flexDirection="row" columnGap={2} flexWrap="wrap">
+              {ACT_CLASSES.filter(c => actTally[c] > 0).map(c => (
+                <Text key={`act-${c}`} bold>{`${ACT_INFO[c].name} ${actTally[c]}`}</Text>
+              ))}
+            </Box>
+          )}
+        </Box>
+      ) : null}
       {rows.length === 0 ? <Text dimColor>Nothing yet.</Text> : null}
       {!help && acts.length > rows.length ? <Text dimColor>{`Latest ${rows.length} of ${acts.length}`}</Text> : null}
       {rows.map((r, i) => {
@@ -1739,6 +1816,7 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
           <Box key={`a-${r.id ?? i}`} flexDirection="column">
             <Box flexDirection="row" gap={1}>
               <Text color={LIST_COLOR[r.decision]} bold>{`${LIST_MARK[r.decision]} ${OUTCOME_WORD[r.decision]}`}</Text>
+              <Text dimColor>{ACT_INFO[actClassOf(r.tool)].name}</Text>
               <Box flexShrink={1}>
                 <Text>{cut(`${r.tool} ${r.subject}`, Math.max(16, width - 14))}</Text>
               </Box>
@@ -2082,7 +2160,7 @@ export const register: Register = on => {
     const toCheck = snap.findings.filter(f => f.severity !== 'info').length
     const active = Object.keys(snap.profiles).map(id => PROFILES.find(x => x.id === id)?.name ?? id)
     const isWorking = live.phase !== 'idle' && live.phase !== 'finish'
-    const beat = { idle: '', prompt: 'on your message', before: 'before a tool', tool: `running ${live.tool}`, after: 'after a tool', finish: '' }[live.phase]
+    const beat = { idle: '', prompt: 'Receive · on your message', before: 'Gate · before a tool', tool: `Act · ${ACT_INFO[actClassOf(live.tool)].name} · running ${live.tool}`, after: 'Check · after a tool', finish: '' }[live.phase]
     return (
       <Box flexDirection="row" columnGap={1} flexWrap="wrap">
         <Text bold color="claude">Loop Pedal</Text>
@@ -2117,7 +2195,7 @@ export const register: Register = on => {
 
     drawsPictures = e.surface !== 'terminal'
     const body =
-      tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width, help)
+      tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width, help, acts)
       : tab === 'board' ? SettingsView(els, $, snap, width, help)
       : tab === 'lint' ? CheckView(els, $, snap, help)
       : tab === 'activity' ? HistoryView(els, $, snap, acts, width, help)

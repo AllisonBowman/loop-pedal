@@ -22,6 +22,34 @@ Every tab leads with a drawing, and the sentences wait behind **? Explain**. In 
 
 A picture only ever holds fixed words and whole numbers, so nothing in a settings file can change one. Rules, commands and confirmations are still shown as exact text.
 
+## What kind of step is this?
+
+Every step of the loop carries two labels: the **class** it belongs to, and what it does **here**, in this project, worked out from your own rules and scripts.
+
+| Step | Class | What Claude Code is doing | A script (hook) here can | "Here" reads like |
+|---|---|---|---|---|
+| 0 When a session starts | **Prepare** | Loads your settings, memory and tools | Add notes for Claude. It can't block anything. | `1 note for Claude` |
+| 1 You send a message | **Receive** | Takes in your message and hands it to Claude | Add context, or refuse the message | `goes straight to Claude` |
+| 2 Before a tool runs | **Gate** | Decides whether the tool may run: stop, ask you, or let through | Stop the tool. The only step that can. | `2 scripts can stop it · 4 blocked · 3 ask first · 12 allowed` |
+| 3 The tool runs | **Act** | The tool itself runs | Nothing. The tool is the step. | `Look 14 · Change 5 · Run 9` |
+| 4 After a tool runs | **Check** | Hands the result back to Claude | Inspect what happened and tell Claude. It can't undo it. | `1 script after edits` |
+| 5 Claude finishes | **Hand back** | The turn returns to you | Run a last check, or send Claude back to work | `straight back to you` |
+
+Inside **Act**, each tool call is one kind of action:
+
+| Class | Tools | What it does |
+|---|---|---|
+| Look | Read, Glob, Grep | Reads or searches files. Changes nothing. |
+| Change | Edit, Write, NotebookEdit | Edits or writes a file |
+| Run | Bash | Runs a shell command |
+| Reach out | WebFetch, WebSearch | Fetches or searches the web |
+| Delegate | Agent | Starts a helper agent with its own loop |
+| Connect | any `mcp__…` tool | Calls a tool from a connected server |
+| Organise | TodoWrite, AskUserQuestion, plan mode | Keeps Claude's own plan, tasks or questions |
+| Other | anything else | A tool Loop Pedal doesn't know yet. Never guessed. |
+
+The class shows as a tag on each step of the ring, under each step's name, in the line above the prompt, and beside every call on History, which also charts the session by kind of action. The classes live in `hooks/ontology.ts`.
+
 ## What it does
 
 | Where | What you get |
@@ -113,7 +141,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
+`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/ontology.ts` is the classes: what kind of step each beat is, what kind of action each tool is, and what a step does in this project. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
 
 ## License
 
