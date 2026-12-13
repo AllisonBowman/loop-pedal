@@ -1369,6 +1369,8 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   const lastAct = live.tool ? actClassOf(live.tool) : null
   const gateRules = rulesOf(snap)
   // On a terminal only the step Claude is on is open; Explain opens them all.
+  // A terminal with Explain off: no blank rows, so the header and every step fit about ten rows.
+  const tight = !drawsPictures && !help
   const isOpen = (beat: LoopBeat) => help || PHASE_BEAT[live.phase] === beat
   const lastTool = live.tool ? `Last: ${cut(`${live.tool} ${live.subject}`.trim(), Math.max(16, width - 14))}` : 'Read, edit, run a command, search…'
   // The drawn loop, on the surfaces that draw an Svg; the rows below stay for the details.
@@ -1390,7 +1392,7 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   }
   return (
     <Box flexDirection="column">
-      <Box flexDirection="row" columnGap={1} flexWrap="wrap" marginTop={1}>
+      <Box flexDirection="row" columnGap={1} flexWrap="wrap" marginTop={tight ? 0 : 1}>
         <Text color={live.phase === 'idle' || live.phase === 'finish' ? undefined : 'claude'} bold>{live.phase === 'idle' || live.phase === 'finish' ? '○' : '●'}</Text>
         <Text>{liveLine(live)}</Text>
       </Box>
@@ -1408,15 +1410,15 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
           ))}
         </Box>
       ) : (
-        <Box flexDirection="column" marginTop={1}>
+        <Box flexDirection="column" marginTop={tight ? 0 : 1}>
           {on('start').length ? BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing, here('start'), help, snap.findings, null, isOpen('start')) : null}
           {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing, here('prompt'), help, snap.findings, null, isOpen('prompt'))}
           {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width, undefined, snap.playing, here('before'), help, snap.findings, Effects(els, 'gate-effects', gateRules, help ? 12 : 4, 4), isOpen('before'))}
           {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width, lastAct ? `${ACT_INFO[lastAct].name} · ${lastTool}` : lastTool, {}, here('tool'), help, [], null, isOpen('tool'))}
           {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width, undefined, snap.playing, here('after'), help, snap.findings, null, isOpen('after'))}
-          <Text dimColor>{'  ↺ 2 to 4 repeat for each tool'}</Text>
+          {tight ? null : <Text dimColor>{'  ↺ 2 to 4 repeat for each tool'}</Text>}
           {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing, here('finish'), help, snap.findings, null, isOpen('finish'))}
-          {help ? null : <Text dimColor>The step Claude is on opens. ? Explain opens them all.</Text>}
+          {help ? null : <Text dimColor>↺ 2 to 4 repeat per tool. ? Explain opens every step.</Text>}
         </Box>
       )}
       {other.length ? (
@@ -2282,7 +2284,7 @@ export const register: Register = on => {
         <Box flexDirection="row" columnGap={1} flexWrap="wrap">
           <Text bold color="claude">Loop Pedal</Text>
           <Button key="refresh" label="Refresh" dimColor onPress={() => refresh($, true)} />
-          <Button key="undo" label="Undo last change" dimColor onPress={() => pressUndo($)} />
+          <Button key="undo" label={drawsPictures ? 'Undo last change' : 'Undo'} dimColor onPress={() => pressUndo($)} />
           <Button key="help" label={help ? '? Hide explanations' : '? Explain'} dimColor={!help} onPress={() => update($, helpAtom, v => !v)} />
         </Box>
         <Text dimColor>{cut(snap.root, width)}</Text>
@@ -2298,9 +2300,11 @@ export const register: Register = on => {
         ) : notice ? (
           <Text dimColor>{notice}</Text>
         ) : null}
-        <Box marginTop={1}>
-          <Text dimColor>{help ? TAB_LEAD[tab] : TAB_SHORT[tab]}</Text>
-        </Box>
+        {tab === 'loop' && !drawsPictures && !help ? null : (
+          <Box marginTop={1}>
+            <Text dimColor>{help ? TAB_LEAD[tab] : TAB_SHORT[tab]}</Text>
+          </Box>
+        )}
         {body}
       </Box>
     )

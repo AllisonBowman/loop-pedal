@@ -646,7 +646,7 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
       expect(await ui.find({ type: 'Text', text: /^■1$/ })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /^here$/ })).toBeUndefined()
       expect(await ui.find({ type: 'Text', text: /^↯ / })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: /^The step Claude is on opens\. \? Explain opens them all\.$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^↺ 2 to 4 repeat per tool\. \? Explain opens every step\.$/ })).toBeDefined()
       // Explain opens every step.
       await ui.press({ key: 'help' })
       expect((await ui.findAll({ type: 'Text', text: /^here$/ })).length).toBe(5)
