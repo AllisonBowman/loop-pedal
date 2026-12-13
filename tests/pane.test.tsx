@@ -488,7 +488,7 @@ test("Breadboard's Overview: the setup in numbers, how one action is decided, an
     await ui.press({ key: 'tab-breadboard' })
     const pics = await ui.findAll({ type: 'Svg' })
     expect(pics.length).toBe(3)
-    const [setup, decide, stack] = pics.map(x => String(x.props.source))
+    const [setup = '', decide = '', stack = ''] = pics.map(x => String(x.props.source))
     expect(setup).toContain('run without')
     expect(setup).toContain('2 things to check')
     expect(decide).toContain('Scripts (hooks)')
@@ -639,7 +639,25 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
     const ui = await $.ui.mount({ ...NARROW, surface })
     if (surface === 'terminal') {
       expect(await ui.find({ type: 'Text', text: /^You send a message$/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /^Repeats for each tool Claude uses$/ })).toBeDefined()
+      // On a terminal each step is one line until Claude is on it: its class,
+      // how many scripts sit on it, and a mark when one of them has a problem.
+      expect((await ui.findAll({ type: 'Text', text: /^(Receive|Gate|Act|Check|Hand back)$/ })).map(t => t.text)).toEqual(['Receive', 'Gate', 'Act', 'Check', 'Hand back'])
+      expect((await ui.findAll({ type: 'Text', text: /^↯\d+$/ })).map(t => t.text)).toEqual(['↯2'])
+      expect(await ui.find({ type: 'Text', text: /^■1$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^here$/ })).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: /^↯ / })).toBeUndefined()
+      expect(await ui.find({ type: 'Text', text: /^The step Claude is on opens\. \? Explain opens them all\.$/ })).toBeDefined()
+      // Explain opens every step.
+      await ui.press({ key: 'help' })
+      expect((await ui.findAll({ type: 'Text', text: /^here$/ })).length).toBe(5)
+      expect(await ui.find({ type: 'Text', text: /^2 scripts can stop it · 0 blocked · 0 ask first · 2 allowed$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^✓ Claude can freely · 2$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^■ Hook script is missing: ~\/\.claude\/hooks\/last-week-guard\.sh$/ })).toBeDefined()
+      expect((await ui.findAll({ type: 'Text', text: /^↯ / })).length).toBe(2)
+      expect(await ui.find({ type: 'Text', text: /^Kinds of step$/ })).toBeDefined()
+      await ui.press({ key: 'help' })
+      await ui.unmount()
+      continue
     } else {
       // The ring is the diagram; under it, only the beats that hold pedals.
       expect(await ui.find({ type: 'Svg' })).toBeDefined()
@@ -683,8 +701,13 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
   const ui = await $.ui.mount({ ...NARROW, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /^Bash git status finished · 1 tool so far this turn$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^◀ now$/ })).toBeDefined()
-  // The Act step now says what kind of action Claude has taken: Bash is a Run.
+  // The step Claude is on is the open one: Check, after the tool. The others stay one line.
+  expect(await ui.find({ type: 'Text', text: /^result goes straight back$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Run 1$/ })).toBeUndefined()
+  // Opened, the Act step says what kind of action Claude has taken: Bash is a Run.
+  await ui.press({ key: 'help' })
   expect(await ui.find({ type: 'Text', text: /^Run 1$/ })).toBeDefined()
+  await ui.press({ key: 'help' })
   await ui.press({ key: 'go-wiring' })
   expect(await ui.find({ type: 'Text', text: /^Every settings file, highest first\.$/ })).toBeDefined()
   await ui.unmount()

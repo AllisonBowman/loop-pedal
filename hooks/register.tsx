@@ -697,6 +697,7 @@ async function connectPhone($: $T, isConfirmed: boolean): Promise<void> {
 async function openBoard($: $T): Promise<void> {
   await refresh($, true)
   const opened = await $.ui.open({ id: PANE, title: 'Loop Pedal', focus: true })
+  if (opened.isPlaced) await toTop($)
   if (!opened.isPlaced) {
     const snap = await read($, snapAtom)
     $.ui.toast(snap ? lintText(snap).split('\n')[0] : 'Breadboard: no snapshot yet.')
@@ -1137,8 +1138,17 @@ const WORDS: readonly [string, string][] = [
 
 const plainName = (src: Source): string => SOURCE_LABEL[src].split(' (')[0]!
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`
+/** Show the top of the pane: the header and tabs, not wherever the last tab was scrolled to. */
+const toTop = async ($: $T): Promise<void> => {
+  try {
+    await $.ui.scroll({ in: PANE, to: 'start' })
+  } catch {
+    // A surface or build with no scrolling: nothing to move.
+  }
+}
 const goTo = async ($: $T, tab: BoardTab): Promise<void> => {
   await update($, tabAtom, () => tab)
+  await toTop($)
 }
 
 function TabBar(els: Els, $: $T, tab: BoardTab, snap: Snapshot | null, acts: ActivityRow[]) {
@@ -1309,9 +1319,23 @@ function PedalRows(els: Els, beat: string, pedals: HookItem[], width: number, pl
   })
 }
 
-function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live, pedals: HookItem[], width: number, note?: string, playing: Record<string, SnapshotPlaying> = {}, here: string[] = [], help = false, findings: Snapshot['findings'] = [], extra: unknown = null) {
+function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live, pedals: HookItem[], width: number, note?: string, playing: Record<string, SnapshotPlaying> = {}, here: string[] = [], help = false, findings: Snapshot['findings'] = [], extra: ReturnType<typeof Effects> | null = null, open = true) {
   const { Box, Text } = els
   const isNow = PHASE_BEAT[live.phase] === beat
+  // Closed: the whole step on one line, so the loop fits a small terminal.
+  if (!open && beat !== 'other') {
+    const cls = STEP_CLASS[beat]
+    const flagged = findings.filter(f => f.severity !== 'info' && pedals.some(hk => f.itemIds.includes(hk.id)))
+    return (
+      <Box key={`beat-${beat}`} flexDirection="row" columnGap={1} flexWrap="wrap">
+        <Text bold>{`○ ${n}`}</Text>
+        <Text bold>{label}</Text>
+        <Text color={CLASS_COLOR[cls]}>{STEP_INFO[cls].name}</Text>
+        {pedals.length ? <Text dimColor>{`↯${pedals.length}`}</Text> : null}
+        {flagged.length ? <Text color={SEV_COLOR[flagged[0]!.severity]}>{`${SEV_MARK[flagged[0]!.severity]}${flagged.length}`}</Text> : null}
+      </Box>
+    )
+  }
   return (
     <Box key={`beat-${beat}`} flexDirection="column">
       <Box flexDirection="row" columnGap={1}>
@@ -1344,7 +1368,8 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   const here = (beat: StepBeat): string[] => (beat === 'tool' ? (used.length ? used : ['no tools used yet this session']) : hereParts(beat, setupOf(beat)))
   const lastAct = live.tool ? actClassOf(live.tool) : null
   const gateRules = rulesOf(snap)
-  const arrow = (key: string) => <Text key={key} dimColor>{'  ↓'}</Text>
+  // On a terminal only the step Claude is on is open; Explain opens them all.
+  const isOpen = (beat: LoopBeat) => help || PHASE_BEAT[live.phase] === beat
   const lastTool = live.tool ? `Last: ${cut(`${live.tool} ${live.subject}`.trim(), Math.max(16, width - 14))}` : 'Read, edit, run a command, search…'
   // The drawn loop, on the surfaces that draw an Svg; the rows below stay for the details.
   const Svg = drawsPictures && 'Svg' in els ? els.Svg : null
@@ -1384,20 +1409,14 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
         </Box>
       ) : (
         <Box flexDirection="column" marginTop={1}>
-          {on('start').length ? [BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing, here('start'), help, snap.findings), arrow('a0')] : null}
-          {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing, here('prompt'), help, snap.findings)}
-          {arrow('a1')}
-          <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
-            <Text dimColor>Repeats for each tool Claude uses</Text>
-            {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width - 4, undefined, snap.playing, here('before'), help, snap.findings, Effects(els, 'gate-effects', gateRules, help ? 12 : 4, 4))}
-            {arrow('a2')}
-            {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width - 4, lastAct ? `${ACT_INFO[lastAct].name} · ${lastTool}` : lastTool, {}, here('tool'), help)}
-            {arrow('a3')}
-            {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width - 4, undefined, snap.playing, here('after'), help, snap.findings)}
-            <Text dimColor>{'  ↺ back to 2 for the next tool'}</Text>
-          </Box>
-          {arrow('a4')}
-          {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing, here('finish'), help, snap.findings)}
+          {on('start').length ? BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing, here('start'), help, snap.findings, null, isOpen('start')) : null}
+          {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing, here('prompt'), help, snap.findings, null, isOpen('prompt'))}
+          {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width, undefined, snap.playing, here('before'), help, snap.findings, Effects(els, 'gate-effects', gateRules, help ? 12 : 4, 4), isOpen('before'))}
+          {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width, lastAct ? `${ACT_INFO[lastAct].name} · ${lastTool}` : lastTool, {}, here('tool'), help, [], null, isOpen('tool'))}
+          {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width, undefined, snap.playing, here('after'), help, snap.findings, null, isOpen('after'))}
+          <Text dimColor>{'  ↺ 2 to 4 repeat for each tool'}</Text>
+          {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing, here('finish'), help, snap.findings, null, isOpen('finish'))}
+          {help ? null : <Text dimColor>The step Claude is on opens. ? Explain opens them all.</Text>}
         </Box>
       )}
       {other.length ? (
@@ -1406,7 +1425,7 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
           {other.map(hk => (
             <Box key={`other-${hk.id}`} flexDirection="column">
               <Text>{`  ${EVENT_WORD[hk.event] ?? hk.event} (${hk.event})`}</Text>
-              {PedalRows(els, `other-${hk.event}`, [hk], width)}
+              {drawsPictures || help ? PedalRows(els, `other-${hk.event}`, [hk], width) : null}
             </Box>
           ))}
         </Box>
@@ -2101,6 +2120,7 @@ async function runCommand($: $T, e: { args: string; origin?: unknown }, name: 'p
   await refresh($, true)
   await update($, tabAtom, () => (name === 'breadboard' ? 'home' : 'loop'))
   const opened = await $.ui.open({ id: PANE, title: 'Loop Pedal', focus: true })
+  if (opened.isPlaced) await toTop($)
   if (!opened.isPlaced) {
     const snap = await read($, snapAtom)
     return { text: `${snap ? lintText(snap) : ''}\n\n${HELP}` }
