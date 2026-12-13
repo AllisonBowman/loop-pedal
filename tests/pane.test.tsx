@@ -43,10 +43,6 @@ function machine(on: On, store: Record<string, unknown> = {}, opts: { policy?: R
     files.set(e.path, { text: String((e as { text?: string }).text), version })
     return { value: { isSet: true, version } }
   })
-  on('fs.remove', (_$, e) => {
-    files.delete(e.path)
-    return { value: undefined }
-  })
   on('command.register', () => ({ value: { command: 'breadboard' } }))
   on('ui.open', (_$, e) => {
     opts.opened?.push((e as { id: string }).id)
