@@ -8,7 +8,8 @@
 // - A rule is about what it matches, so the words are "if Claude tries to",
 //   never "Claude can never". A command rule matches the command as written.
 // - A rule Claude Code never applies is called out as having no effect, and
-//   still counted, so the totals match the counts shown everywhere else.
+//   still counted, so the totals match the counts shown everywhere else. So is
+//   a rule that a stricter list always matches first.
 // - A path starting with one / is anchored at the settings file that holds
 //   the rule, not at the disk; a path with no prefix is anchored at the
 //   folder the session runs in.
@@ -72,19 +73,20 @@ export function pathWords(spec: string | undefined, source?: Source): string {
     where = anchorWords(source)
   } else {
     rest = s.replace(/^\.\//, '')
-    isBare = rest === s && !s.includes('/')
+    isBare = rest === s && !s.includes('/') && s !== '..'
   }
+  // A path that says where it is (disk or home), or climbs out with "..", is shown as written; the others say where they start.
+  const asWritten = prefix !== '' || /^\.\.(\/|$)/.test(rest)
   if (rest === '' || rest === '.' || rest === '*' || rest === '**' || rest === '**/*') return `anything ${where}`
   if (isBare) return rest.includes('*') ? `any file matching ${rest} ${where}` : `any file named ${rest} ${where}`
   let m = /^\*\*\/([^*/]+)$/.exec(rest)
   if (m) return `any file named ${m[1]} ${where}`
   m = /^\*\*\/([^/]*\*[^/]*)$/.exec(rest)
   if (m) return `any file matching ${m[1]} ${where}`
-  // A path that says where it is (disk or home) is shown as written; the others say where they start.
   m = /^(.+?)\/\*\*(?:\/\*)?$/.exec(rest)
-  if (m) return prefix ? `anything under ${prefix}${m[1]}` : `anything under ${m[1]} ${where}`
-  if (rest.includes('*')) return prefix ? `files matching ${prefix}${rest}` : `files matching ${rest} ${where}`
-  return prefix ? `${prefix}${rest}` : `${rest} ${where}`
+  if (m) return asWritten ? `anything under ${prefix}${m[1]}` : `anything under ${m[1]} ${where}`
+  if (rest.includes('*')) return asWritten ? `files matching ${prefix}${rest}` : `files matching ${rest} ${where}`
+  return asWritten ? `${prefix}${rest}` : `${rest} ${where}`
 }
 
 /** A Bash rule's pattern, split into what comes before a trailing wildcard and how the wildcard is written. */
@@ -93,7 +95,10 @@ function trailing(spec: string): { head: string; star: string } | null {
   return m ? { head: m[1]!.trim(), star: m[2]! } : null
 }
 
-const ANY_COMMAND = /^[\s*:]*$/
+/** A pattern certain to match every command: wildcards and spaces alone. */
+const EVERY_COMMAND = /^\*[\s*]*$/
+/** The same, plus ":*", the older spelling of a lone trailing wildcard. Used for wording and order, never to call another rule dead. */
+const ANY_COMMAND = /^(\*[\s*]*|:\*)$/
 
 /** A Bash rule's pattern, said the way a person would. */
 function commandWords(spec: string | undefined): string {
@@ -122,13 +127,14 @@ function deadReason(tool: string, content: string | undefined): string {
 }
 
 /** Reasons that only repeat the target, or say nothing a person can use. */
-const BORING_WHY = /^(any shell command at all$|a family|read-only$|unparsed|matches every|fetch any)|: a whole tool family|not recognised/
+const BORING_WHY = /^(any shell command at all$|a family|read-only$|unparsed|matches every|fetch any|edit files anywhere)|: a whole tool family|not recognised/
 
 /**
  * One rule, in plain words. Never throws: a rule it can't read is described
- * as itself. `source` is the settings file the rule is in.
+ * as itself. `source` is the settings file the rule is in, `list` the list
+ * it is in: a few phrases are true of an allow rule only.
  */
-export function explainRule(rule: string, source?: Source): RuleEffect {
+export function explainRule(rule: string, source?: Source, list?: ListName): RuleEffect {
   const p = parseRule(rule)
   if (!p) return { act: 'other', verb: 'use', target: `whatever matches ${rule.trim()}`, why: '' }
   if (p.tool === '*') return { act: 'other', verb: 'use', target: 'any tool at all', why: '' }
@@ -153,8 +159,11 @@ export function explainRule(rule: string, source?: Source): RuleEffect {
   }
   if (p.tool === 'Agent' || p.tool === 'Task') return { act, verb: 'start', target: p.content ? `the ${p.content} helper agent` : 'any helper agent', why }
   // Any other tool: the rule is about that one tool, whatever kind of action it takes.
-  const inProject = p.content?.trim() === '*' && (PATH_AS_EDIT.has(p.tool) || PATH_AS_READ.has(p.tool))
-  return { act, verb: 'use', target: inProject ? `the ${p.tool} tool ${HERE}` : p.content ? `${p.tool} for ${p.content}` : `the ${p.tool} tool`, why }
+  // Tool(*) on a file tool is the whole tool. Claude Code's pages give it a place
+  // ("only in the working directories") for an allow rule on Write or NotebookEdit, and for nothing else.
+  const isStar = p.content?.trim() === '*' && (PATH_AS_EDIT.has(p.tool) || PATH_AS_READ.has(p.tool))
+  const inProject = isStar && list === 'allow' && (p.tool === 'Write' || p.tool === 'NotebookEdit')
+  return { act, verb: 'use', target: inProject ? `the ${p.tool} tool ${HERE}` : p.content && !isStar ? `${p.tool} for ${p.content}` : `the ${p.tool} tool`, why }
 }
 
 /** What one list does to one kind of action: the targets it names, and why they matter. */
@@ -192,35 +201,65 @@ const ACT_ORDER: readonly ActClass[] = ['look', 'change', 'run', 'reach', 'deleg
 
 const flat = (rule: string): string => rule.trim().replace(/\s+/g, ' ')
 
+type Placed = { rule: string; source?: Source }
+
+/** Which folder a path with one leading slash starts in, as a key: project and local files share one, the others each have their own. */
+const anchorKey = (source: Source | undefined): string => (source === 'user' || source === 'policy' || source === 'flag' ? source : 'project')
+
 /**
- * Whether a blocking or ask-first rule matches every call an allow rule lets
- * through, so the allow never decides anything. Only the cases that are
- * certain: the same rule, the whole tool, or a command family that holds it.
+ * Whether a stricter rule matches every call a looser rule would decide, so
+ * the looser one never decides anything. Only the cases that are certain: the
+ * same rule, the whole tool, or a command family that holds it.
  */
-function covers(strict: string, allow: string): boolean {
-  if (flat(strict) === flat(allow)) return true
-  const a = parseRule(strict)
-  const b = parseRule(allow)
+function covers(strict: Placed, loose: Placed): boolean {
+  const a = parseRule(strict.rule)
+  const b = parseRule(loose.rule)
+  if (flat(strict.rule) === flat(loose.rule)) {
+    // The same text is the same rule, except a path with one leading slash: it
+    // starts at each rule's own settings file, so the two can name different folders.
+    const anchored = !!a && (a.tool === 'Read' || a.tool === 'Edit') && /^\/(?!\/)/.test(a.content?.trim() ?? '')
+    return !anchored || anchorKey(strict.source) === anchorKey(loose.source)
+  }
   if (!a || !b || deadReason(a.tool, a.content)) return false
   if (a.tool === '*' && a.content === undefined) return true
+  // An Edit rule applies to every built-in tool that edits files.
+  if (a.tool === 'Edit' && a.content === undefined && PATH_AS_EDIT.has(b.tool)) return true
   if (a.tool !== b.tool) return false
   if (a.content === undefined) return true
   if ((a.tool !== 'Bash' && a.tool !== 'PowerShell') || b.content === undefined) return false
   const ac = a.content.trim()
-  if (ANY_COMMAND.test(ac)) return true
+  if (EVERY_COMMAND.test(ac)) return true
   const t = trailing(ac)
   if (!t || t.head === '' || t.head.includes('*')) return false
   const bc = b.content.trim()
-  return t.star === '*' ? bc.startsWith(t.head) : bc === t.head || bc.startsWith(`${t.head} `) || bc.startsWith(`${t.head}:`)
+  // "ls*" takes in every command that starts with those letters. "ls *" and "ls:*"
+  // stop at the end of the word, so they hold "ls", "ls …" and the other spelling of themselves, and nothing else.
+  return t.star === '*' ? bc.startsWith(t.head) : bc === t.head || bc.startsWith(`${t.head} `) || bc === `${t.head}:*`
 }
 
-/** How much a rule takes in: the whole tool first, then by what the classifier makes of it. */
+/**
+ * How much a rule takes in, smallest number first: every tool, then a whole
+ * tool or a whole MCP server, then the whole disk or home folder, then a whole
+ * project, then the rest by what the classifier makes of them.
+ */
 function breadth(rule: string): number {
   const p = parseRule(rule)
-  if (!p || p.tool === '*') return 0
+  if (!p) return 0
+  if (p.tool === '*') return -1
+  const byRisk = 5 - RISK_ORDER[classifyRule(rule).risk]
+  if (p.tool.startsWith('mcp__')) {
+    const name = p.tool.split('__').slice(2).join('__')
+    return name === '' || name === '*' ? 0 : byRisk
+  }
   const c = p.content?.trim()
-  if (c === undefined || ANY_COMMAND.test(c)) return 0
-  return 5 - RISK_ORDER[classifyRule(rule).risk]
+  if (c === undefined) return 0
+  // File rules come before the any-command test: "*" alone would pass it.
+  if (p.tool === 'Read' || p.tool === 'Edit') {
+    if (/^(\/\/|~\/?)(\*\*?(\/\*)?)?$/.test(c)) return 0.5
+    if (/^(\.?\/)?(\*\*?(\/\*)?|\.)?$/.test(c)) return 0.75
+    return byRisk
+  }
+  return c === '' || ANY_COMMAND.test(c) ? 0 : byRisk
 }
 
 /**
@@ -232,11 +271,14 @@ function breadth(rule: string): number {
 export function groupEffects(rules: readonly { list: ListName; rule: string; source?: Source }[]): EffectGroup[] {
   type Building = EffectGroup & { rank: number[] }
   const groups = new Map<string, Building>()
-  const strict = rules.filter(r => r.list !== 'allow')
+  const denies = rules.filter(r => r.list === 'deny')
+  const asks = rules.filter(r => r.list === 'ask')
   for (const { list, rule, source } of rules) {
-    const e = explainRule(rule, source)
-    // An allow rule that a block or an ask always beats decides nothing.
-    const beaten = list === 'allow' && !e.dead ? (strict.find(s => s.list === 'deny' && covers(s.rule, rule)) ?? strict.find(s => covers(s.rule, rule))) : undefined
+    const e = explainRule(rule, source, list)
+    // Blocked is read first, then ask first, then allowed, and the first match
+    // decides. So a rule that a stricter list always matches too decides nothing.
+    const me = { rule, source }
+    const beaten = e.dead || list === 'deny' ? undefined : (denies.find(s => covers(s, me)) ?? (list === 'allow' ? asks.find(s => covers(s, me)) : undefined))
     const dead = e.dead ?? (beaten ? (beaten.list === 'deny' ? 'a blocking rule also matches, and blocking wins' : 'an ask-first rule also matches, and asking wins') : '')
     const key = dead ? `${list}|dead` : `${list}|${e.act}|${e.verb}`
     const g: Building = groups.get(key) ?? (dead ? { list, act: 'other', verb: 'no effect', targets: [], whys: [], count: 0, dead: true, rank: [] } : { list, act: e.act, verb: e.verb, targets: [], whys: [], count: 0, rank: [] })
@@ -264,7 +306,7 @@ export function groupEffects(rules: readonly { list: ListName; rule: string; sou
   return [...groups.values()]
     .sort((a, b) => listOrder.indexOf(a.list) - listOrder.indexOf(b.list) || order(a) - order(b))
     .map(({ rank, ...g }) => {
-      // Widest first, so a short row never hides the rule that takes in everything.
+      // Widest first, so a short row shows the rule that takes in the most.
       const sorted = g.targets.map((t, i) => ({ t, r: rank[i]!, i })).sort((x, y) => x.r - y.r || x.i - y.i)
       return { ...g, targets: sorted.map(x => x.t) }
     })

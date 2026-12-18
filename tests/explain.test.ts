@@ -2,7 +2,9 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import { LIST_OUTCOME, explainHook, explainRule, firstFew, groupEffects, pathWords } from '../hooks/explain'
 
-const say = (rule: string, source?: 'user' | 'project' | 'local' | 'policy' | 'flag') => { const e = explainRule(rule, source); return `${e.verb} ${e.target}` }
+const say = (rule: string, source?: 'user' | 'project' | 'local' | 'policy' | 'flag', list?: 'allow' | 'ask' | 'deny') => { const e = explainRule(rule, source, list); return `${e.verb} ${e.target}` }
+/** What groupEffects makes of some rules, one line per group: "allow no effect: a · b". */
+const groupsOf = (rules: { list: 'allow' | 'ask' | 'deny'; rule: string; source?: 'user' | 'project' | 'local' | 'policy' | 'flag' }[]) => groupEffects(rules).map(g => `${g.list} ${g.verb}: ${g.targets.join(' · ')}`)
 
 describe('a rule in plain words', () => {
   test('commands: a family, an exact command, or anything', () => {
@@ -62,13 +64,41 @@ describe('a rule in plain words', () => {
     expect(say('Edit(//etc/**)')).toBe('edit anything under /etc')
   })
 
+  test('a path that climbs out of the project is shown as written, with no place named', () => {
+    expect(say('Read(../**)')).toBe('read anything under ..')
+    expect(say('Edit(../other/**)')).toBe('edit anything under ../other')
+    expect(say('Read(../notes.txt)')).toBe('read ../notes.txt')
+    expect(say('Read(..)')).toBe('read ..')
+    expect(say('Read(../*.pem)')).toBe('read files matching ../*.pem')
+  })
+
+  test('a path with one leading slash in a launch flag or managed file starts beside that file', () => {
+    expect(say('Read(/x/**)', 'flag')).toBe('read anything under x beside its settings file')
+    expect(say('Read(/x/**)', 'policy')).toBe('read anything under x beside its settings file')
+  })
+
+  test('only a pattern made of wildcards is every command', () => {
+    expect(say('Bash(* *)')).toBe('run any command at all')
+    expect(say('Bash(:*)')).toBe('run any command at all')
+    // ":" is a command of its own (the shell's do-nothing).
+    expect(say('Bash(:)')).toBe('run :')
+    expect(say('Bash(: *)')).toBe('run : …')
+  })
+
   test('a rule names its own tool, not every tool of the same kind', () => {
     // Only Read and Edit rules are about files in general.
     expect(say('ToolSearch')).toBe('use the ToolSearch tool')
     expect(say('LSP')).toBe('use the LSP tool')
     expect(say('NotebookEdit')).toBe('use the NotebookEdit tool')
     expect(say('Write')).toBe('use the Write tool')
-    expect(say('Write(*)')).toBe('use the Write tool in this project')
+    // Tool(*) is the whole tool. It is given a place only where Claude Code's pages give one: an allow rule on Write or NotebookEdit.
+    expect(say('Write(*)')).toBe('use the Write tool')
+    expect(say('Write(*)', 'project', 'deny')).toBe('use the Write tool')
+    expect(say('Write(*)', 'project', 'allow')).toBe('use the Write tool in this project')
+    expect(say('NotebookEdit(*)', 'project', 'allow')).toBe('use the NotebookEdit tool in this project')
+    for (const tool of ['Grep', 'Glob', 'MultiEdit']) expect(say(`${tool}(*)`, 'project', 'allow')).toBe(`use the ${tool} tool`)
+    expect(say('Task(Explore)')).toBe('start the Explore helper agent')
+    expect(say('Agent')).toBe('start any helper agent')
     expect(say('Grep')).toBe('use the Grep tool')
     // Only Agent and Task rules are about helper agents.
     expect(say('SendMessage')).toBe('use the SendMessage tool')
@@ -112,7 +142,8 @@ describe('a rule in plain words', () => {
 
   test('a rule that lets any command through never loses its warning', () => {
     for (const name of ['sudo', 'env', 'bash', 'python']) expect(explainRule(`Bash(${name} *)`).why).toBe(`any ${name} command: it can run anything`)
-    expect(explainRule('Edit').why).toBe('edit files anywhere, not just the project')
+    // Nothing on Claude Code's pages says how far a bare Edit rule reaches, so no reach is claimed.
+    expect(explainRule('Edit').why).toBe('')
     expect(explainRule('Read').why).toBe('read any file, secrets included')
   })
 })
@@ -186,6 +217,64 @@ describe('rules grouped by what they cause', () => {
     expect(groupEffects([{ list: 'ask', rule: 'Bash(git push *)' }, { list: 'allow', rule: 'Bash(git *)' }]).map(g => `${g.list} ${g.verb}`)).toEqual(['ask run', 'allow run'])
   })
 
+  test('a rule on each of a tool\'s own fields is called out, and so is a path on each tool that ignores one', () => {
+    const own = "Claude Code ignores a rule on a tool's own field, such as command: or path:"
+    for (const rule of ['Bash(command:rm *)', 'Read(path:/etc)', 'Read(file_path:/etc)', 'WebFetch(url:https://example.com)', 'NotebookEdit(notebook_path:a.ipynb)']) expect(explainRule(rule).dead).toBe(own)
+    for (const tool of ['Write', 'NotebookEdit', 'MultiEdit']) expect(explainRule(`${tool}(docs/**)`).dead).toBe(`a path rule counts only when written as Edit(…), not ${tool}(…)`)
+    for (const tool of ['Grep', 'Glob']) expect(explainRule(`${tool}(docs/**)`).dead).toBe(`a path rule counts only when written as Read(…), not ${tool}(…)`)
+  })
+
+  test('a command family beats only the commands it matches', () => {
+    // "npm run test *" stops at the word, so "npm run test:unit" is another command and stays allowed.
+    expect(groupsOf([{ list: 'ask', rule: 'Bash(npm run test *)' }, { list: 'allow', rule: 'Bash(npm run test:unit)' }, { list: 'allow', rule: 'Bash(npm run test:unit *)' }])).toEqual(['ask run: npm run test …', 'allow run: npm run test:unit · npm run test:unit …'])
+    expect(groupsOf([{ list: 'ask', rule: 'Bash(rake db *)' }, { list: 'allow', rule: 'Bash(rake db:migrate)' }])[1]).toBe('allow run: rake db:migrate')
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(yarn deploy:*)' }, { list: 'allow', rule: 'Bash(yarn deploy:staging)' }])[1]).toBe('allow run: yarn deploy:staging')
+    // The other spelling of the same family, the bare word, and a longer command are all inside it.
+    expect(groupsOf([{ list: 'ask', rule: 'Bash(git push *)' }, { list: 'allow', rule: 'Bash(git push:*)' }, { list: 'allow', rule: 'Bash(git push)' }, { list: 'allow', rule: 'Bash(git push origin main)' }])[1]).toBe('allow no effect: Bash(git push:*) · Bash(git push) · Bash(git push origin main)')
+    // No space before the wildcard: every command that starts with those letters.
+    expect(groupsOf([{ list: 'ask', rule: 'Bash(gh*)' }, { list: 'allow', rule: 'Bash(ghost *)' }])[1]).toBe('allow no effect: Bash(ghost *)')
+    // ":" is one command, not every command.
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(:)' }, { list: 'allow', rule: 'Bash(npm test *)' }])[1]).toBe('allow run: npm test …')
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(: *)' }, { list: 'allow', rule: 'Bash(npm test *)' }])[1]).toBe('allow run: npm test …')
+    // Every command, and every tool.
+    expect(groupsOf([{ list: 'ask', rule: 'Bash(*)' }, { list: 'allow', rule: 'Bash(npm test *)' }])[1]).toBe('allow no effect: Bash(npm test *)')
+    expect(groupsOf([{ list: 'deny', rule: '*' }, { list: 'allow', rule: 'Read(docs/**)' }])[1]).toBe('allow no effect: Read(docs/**)')
+  })
+
+  test('the same path in two settings files is the same rule only when both start in the same folder', () => {
+    // One leading slash starts at the file that holds the rule: ~/.claude for yours, the project for the project's.
+    const split = groupEffects([{ list: 'ask', rule: 'Edit(/docs/**)', source: 'user' }, { list: 'allow', rule: 'Edit(/docs/**)', source: 'project' }])
+    expect(split.map(g => `${g.list} ${g.verb}: ${g.targets.join(' · ')}`)).toEqual(['ask edit: anything under docs in your ~/.claude folder', 'allow edit: anything under docs in this project'])
+    expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'policy' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'local' }])[1]).toBe('allow read: anything under secrets in this project')
+    // The project's two files share a folder, and so does a rule given no file at all.
+    expect(groupsOf([{ list: 'ask', rule: 'Edit(/docs/**)', source: 'project' }, { list: 'allow', rule: 'Edit(/docs/**)', source: 'local' }])[1]).toBe('allow no effect: Edit(/docs/**)')
+    expect(groupsOf([{ list: 'ask', rule: 'Edit(/docs/**)' }, { list: 'allow', rule: 'Edit(/docs/**)', source: 'project' }])[1]).toBe('allow no effect: Edit(/docs/**)')
+    // Two slashes are the disk wherever the rule sits.
+    expect(groupsOf([{ list: 'deny', rule: 'Read(//etc/**)', source: 'user' }, { list: 'allow', rule: 'Read(//etc/**)', source: 'project' }])[1]).toBe('allow no effect: Read(//etc/**)')
+  })
+
+  test('blocked is read before ask first, and ask first before allowed', () => {
+    // An ask-first rule that a blocking rule always matches too never asks.
+    const groups = groupEffects([{ list: 'deny', rule: 'Bash' }, { list: 'ask', rule: 'Bash(git push *)' }, { list: 'ask', rule: 'Read(docs/**)' }])
+    expect(groups.map(g => `${g.list} ${g.verb}: ${g.targets.join(' · ')}`)).toEqual(['deny run: any command at all', 'ask read: anything under docs in this project', 'ask no effect: Bash(git push *)'])
+    expect(groups[2]?.whys).toEqual(['a blocking rule also matches, and blocking wins'])
+    // With a block and an ask both matching, the reason is the block, whichever is written first.
+    const both = groupEffects([{ list: 'ask', rule: 'Bash(git *)' }, { list: 'deny', rule: 'Bash(git push *)' }, { list: 'allow', rule: 'Bash(git push origin)' }])
+    expect(both.find(g => g.list === 'allow')?.whys).toEqual(['a blocking rule also matches, and blocking wins'])
+    // An Edit rule takes in every tool that edits files; a Read rule is not said to take in Grep or Glob.
+    expect(groupsOf([{ list: 'deny', rule: 'Edit' }, { list: 'allow', rule: 'Write' }, { list: 'allow', rule: 'NotebookEdit(*)' }, { list: 'allow', rule: 'Read' }])).toEqual(['deny edit: any file', 'allow read: any file', 'allow no effect: Write · NotebookEdit(*)'])
+    expect(groupsOf([{ list: 'deny', rule: 'Read' }, { list: 'allow', rule: 'Grep' }])[1]).toBe('allow use: the Grep tool')
+  })
+
+  test('the rule that takes in the most comes first, whatever kind it is', () => {
+    const first = (rules: string[]) => firstFew(groupEffects(rules.map(rule => ({ list: 'allow' as const, rule })))[0]!.targets, 4)
+    expect(first(['mcp__github__create_issue', 'mcp__github__list_issues', 'mcp__github__get_issue', 'mcp__github__search_code', 'mcp__github'])).toMatch(/^any tool from the github server · /)
+    expect(first(['mcp__a__one', 'mcp__a__two', 'mcp__a__three', 'mcp__a__four', 'mcp__b__*'])).toMatch(/^any tool from the b server · /)
+    expect(first(['Monitor', 'CronCreate', 'TaskStop', 'EnterWorktree', '*'])).toMatch(/^any tool at all · /)
+    expect(first(['Read(.env)', 'Read(a/.env)', 'Read(b/.env)', 'Read(c/.env)', 'Read(//**)', 'Read(~/**)'])).toMatch(/^anything on this computer · anything in your home folder · /)
+    expect(first(['Edit(a.txt)', 'Edit(b.txt)', 'Edit(c.txt)', 'Edit(d.txt)', 'Edit(*)', 'Edit(//**)'])).toMatch(/^anything on this computer · anything in this project · /)
+  })
+
   test('the widest rule comes first, so a short row never hides it', () => {
     const [group] = groupEffects(['Bash(npm test *)', 'Bash(git status)', 'Bash(ls *)', 'Bash(cat *)', 'Bash'].map(rule => ({ list: 'allow' as const, rule })))
     expect(group?.targets[0]).toBe('any command at all')
@@ -225,6 +314,7 @@ describe('a script in plain words', () => {
     expect(explainHook({ event: 'SessionStart', matcher: 'compact' })).toBe('Runs when a session starts (only after the conversation is shortened). What it prints goes to Claude')
     expect(explainHook({ event: 'SessionStart', matcher: 'startup|resume', isNote: true })).toBe('Gives Claude a note when a session starts (only a new session or a resumed session)')
     expect(explainHook({ event: 'SessionStart', matcher: 'odd.*' })).toBe('Runs when a session starts (only for odd.*). What it prints goes to Claude')
+    expect(explainHook({ event: 'SessionStart', matcher: 'clear|fork' })).toBe('Runs when a session starts (only after /clear or a forked session). What it prints goes to Claude')
   })
 
   test("a failing pedal can't send Claude back, block a message or report to Claude", () => {
