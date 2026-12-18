@@ -40,7 +40,7 @@ export const STEP_INFO: Record<StepClass, { name: string; does: string; scripts:
   gate: {
     name: 'Gate',
     does: 'Claude Code decides whether the tool Claude asked for may run: stop it, ask you, or let it through.',
-    scripts: 'A script here can stop the tool. This is the only step that can.',
+    scripts: 'A script here can stop the tool, change it, or approve what no rule covers. No other step can stop a tool.',
   },
   act: {
     name: 'Act',
@@ -146,7 +146,7 @@ export function hereParts(beat: StepBeat, s: BeatSetup): string[] {
   const runs = Math.max(0, s.scripts - s.notes)
   if (beat === 'start') {
     if (s.scripts === 0) return ['nothing added']
-    return [s.notes ? `${plural(s.notes, 'note')} for Claude` : '', runs ? `${plural(runs, 'script')} run` : ''].filter(Boolean)
+    return [s.notes ? `${plural(s.notes, 'note')} for Claude` : '', runs ? `${plural(runs, 'script')} ${runs === 1 ? 'runs' : 'run'}` : ''].filter(Boolean)
   }
   if (beat === 'prompt') {
     if (s.scripts === 0) return ['goes straight to Claude']
@@ -162,7 +162,7 @@ export function hereParts(beat: StepBeat, s: BeatSetup): string[] {
   }
   if (beat === 'finish') {
     if (s.scripts === 0) return ['straight back to you']
-    return [`${plural(s.scripts, 'script')} run first`]
+    return [`${plural(s.scripts, 'script')} ${s.scripts === 1 ? 'runs' : 'run'} first`]
   }
   return []
 }

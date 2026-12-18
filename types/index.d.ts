@@ -3,7 +3,15 @@
 export type BoardTab = 'loop' | 'home' | 'board' | 'lint' | 'activity' | 'profiles' | 'mechanic'
 
 /** The beat Claude is on in the current turn, as the Loop tab draws it. */
-export type Live = { phase: 'idle' | 'prompt' | 'before' | 'tool' | 'after' | 'finish'; tool: string; subject: string; laps: number }
+export type Live = {
+  phase: 'idle' | 'prompt' | 'before' | 'tool' | 'after' | 'finish'
+  tool: string
+  subject: string
+  /** Tools that ran this turn. A blocked or refused call is not one. */
+  laps: number
+  /** The call named here was blocked or refused, so it stopped at the Gate step. */
+  refused?: boolean
+}
 
 export type SnapshotLayer = {
   source: 'policy' | 'flag' | 'local' | 'project' | 'user'

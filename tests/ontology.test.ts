@@ -67,6 +67,10 @@ describe('what a step does here', () => {
     expect(hereParts('start', { ...NONE, scripts: 1, notes: 1 })).toEqual(['1 note for Claude'])
     expect(hereParts('after', { ...NONE, scripts: 3, editOnly: 2 })).toEqual(['2 scripts after edits', '1 script after tools'])
     expect(hereParts('finish', { ...NONE, scripts: 2 })).toEqual(['2 scripts run first'])
+    // One script: the verb agrees.
+    expect(hereParts('finish', { ...NONE, scripts: 1 })).toEqual(['1 script runs first'])
+    expect(hereParts('start', { ...NONE, scripts: 1 })).toEqual(['1 script runs'])
+    expect(hereParts('start', { ...NONE, scripts: 3, notes: 1 })).toEqual(['1 note for Claude', '2 scripts run'])
   })
 })
 
@@ -86,7 +90,9 @@ describe('the classes, drawn', () => {
     expect(svg).toContain(`>${ACT_INFO.look.name}<`)
     expect(svg).toContain(`>${ACT_INFO.run.name}<`)
     expect(svg).not.toContain(`>${ACT_INFO.change.name}<`)
-    expect(actsAlt(tallyActs(['Read', 'Bash', 'Bash']))).toBe('Actions this session by class: Look 1, Run 2.')
+    expect(actsAlt(tallyActs(['Read', 'Bash', 'Bash']))).toBe('Actions that ran this session, by class: Look 1, Run 2.')
+    // Once older calls have dropped off the list, the words say which calls are counted.
+    expect(actsAlt(tallyActs(['Read']), 150)).toBe('Actions that ran in the last 150 tool calls, by class: Look 1.')
     expect(actsSvg(tallyActs([]))).toContain('No actions yet this session')
   })
 })

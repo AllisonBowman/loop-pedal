@@ -307,7 +307,11 @@ test('a profile whose rules were removed behind its back says so', async ($, on)
     return { ...j, permissions: { ...p, deny: p.deny.filter(r => r !== 'Read(~/.ssh/**)') } }
   })
   await ui.press({ key: 'refresh' })
-  expect(await ui.find({ type: 'Text', text: /on, 1 rule\(s\) missing/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^◐ on, 1 rule missing$/ })).toBeDefined()
+  // The dial does not draw it as plainly on: its pin is hollow, with the fixed words "rules missing".
+  const dial = await ui.find({ type: 'Svg' })
+  expect(String(dial?.props.alt)).toMatch(/Away \(on, but some of its rules are missing\)/)
+  expect(String(dial?.props.source)).toContain('>rules missing<')
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-lint' })
   expect(await ui.find({ type: 'Text', text: /Away is on, but 1 of its rules are gone/ })).toBeDefined()
   await ui.unmount()
@@ -474,9 +478,15 @@ test("Breadboard's Overview: the setup in numbers, how one action is decided, an
   // The long explanations wait behind Explain.
   expect(await term.find({ type: 'Text', text: /^Script on an event \(hook\)$/ })).toBeUndefined()
   expect(await term.find({ type: 'Text', text: /^Your setup at a glance\.$/ })).toBeDefined()
+  // The mode shown is the one the files start in, and the pane always says so: it can't see the mode you're in now.
+  expect(await term.find({ type: 'Text', text: /^Files start in$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^Manual, when no rule matches: asks before commands, file edits and network requests\.$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^That is the mode your files start in\. The mode you're in right now shows under the prompt\.$/ })).toBeDefined()
+  // A script before a tool is said to run first, with all three things it can do.
+  expect(await term.find({ type: 'Text', text: /^↯ 2 scripts run before any rule is read\. Each can stop a tool, change it, or approve what no rule covers \(see Loop\)\.$/ })).toBeDefined()
   await term.press({ key: 'help' })
   expect(await term.find({ type: 'Text', text: /^Script on an event \(hook\)$/ })).toBeDefined()
-  expect(await term.find({ type: 'Text', text: /^Manual is the mode your files start in\./ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /shows under the prompt, and you can switch it any time\.$/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /^What your setup lets Claude do/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /^A match stops it\. Nothing below can undo that\.$/ })).toBeDefined()
   await term.press({ key: 'help' })
@@ -564,9 +574,13 @@ test('Presets says when to use each one and what it changes, with the exact rule
   expect(await ui.find({ type: 'Text', text: /^Use it when you're stepping away/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^\? \+\d+ ask first$/ })).toBeDefined()
   // What the rules cause is said in plain words: which kind of action, on what, and why it matters.
-  expect(await ui.find({ type: 'Text', text: /^✕ Claude can never · 11$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^any file named \.env · any file matching \.env\.\* · anything under ~\/\.ssh · anything under ~\/\.aws · \+7 more$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^✕ Refused if Claude tries to · 11$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^any file named \.env in this project · any file matching \.env\.\* in this project · anything under ~\/\.ssh · anything under ~\/\.aws · \+7 more$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^→ reads secrets$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\? You're asked if Claude tries to · 34$/ })).toBeDefined()
+  // A rule is not a wall. Each card says where each kind leaks, once, however many groups it applies to.
+  expect((await ui.findAll({ type: 'Text', text: /^· Some shell commands can still reach files these rules cover\.$/ })).length).toBe(2)
+  expect((await ui.findAll({ type: 'Text', text: /^· A command rule matches the command as written: the same act written another way gets through\.$/ })).length).toBe(2)
   expect(await ui.find({ type: 'Text', text: /^Ask before anything that reaches the network/ })).toBeDefined()
   await ui.press({ key: 'on-careful' })
   expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).toMatch(/Careful \(on\) and Away \(off\)/)
@@ -613,8 +627,11 @@ test('no picture carries anything a settings file, a command or a loop name says
   for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...NARROW, surface })
     let seen = 0
-    for (const keys of [['tab-loop'], ['tab-breadboard', 'tab-home'], ['tab-lint'], ['tab-activity'], ['tab-profiles'], ['help'], ['tab-home'], ['tab-activity']]) {
+    // Every tab, with Explain off and then on. Ask comes last: it leaves Breadboard's own tabs.
+    for (const keys of [['tab-loop'], ['tab-breadboard', 'tab-home'], ['tab-board'], ['tab-lint'], ['tab-activity'], ['tab-profiles'], ['help'], ['tab-home'], ['tab-activity'], ['tab-lint'], ['tab-profiles'], ['tab-board'], ['tab-loop'], ['tab-mechanic']]) {
       for (const key of keys) await ui.press({ key })
+      // The engine skips a pane whose tree it refuses, so every stop checks the pane is still there.
+      expect(await ui.find({ type: 'Button', key: 'refresh' })).toBeDefined()
       for (const pic of await ui.findAll({ type: 'Svg' })) {
         seen += 1
         const source = String(pic.props.source)
@@ -625,8 +642,188 @@ test('no picture carries anything a settings file, a command or a loop name says
     }
     expect(seen).toBeGreaterThanOrEqual(8)
     await ui.press({ key: 'help' })
+    await ui.press({ key: 'tab-loop' })
     await ui.unmount()
   }
+})
+
+test('every tab draws on every surface, with a script on every kind of event', async ($, on) => {
+  const m = machine(on)
+  m.edit(LOCAL, () => ({
+    hooks: {
+      SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'echo hello' }] }],
+      Notification: [{ hooks: [{ type: 'command', command: 'echo ping' }] }],
+      PostToolUse: [{ matcher: 'Edit|Write', hooks: [{ type: 'command', command: 'echo edited' }] }],
+      SubagentStop: [{ hooks: [{ type: 'command', command: 'echo sub' }] }],
+    },
+  }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...NARROW, surface })
+    for (const keys of [['tab-loop'], ['tab-breadboard', 'tab-home'], ['tab-board'], ['tab-lint'], ['tab-activity'], ['tab-profiles'], ['help'], ['tab-home'], ['tab-board'], ['tab-lint'], ['tab-activity'], ['tab-profiles'], ['tab-loop']]) {
+      for (const key of keys) await ui.press({ key })
+      expect(await ui.find({ type: 'Button', key: 'refresh' })).toBeDefined()
+      expect((await ui.findAll({ type: 'Svg' })).length > 0).toBe(surface !== 'terminal' && !keys.includes('tab-board'))
+    }
+    // Explain is on, on the Loop tab: each script says what it does on its own event.
+    expect(await ui.find({ type: 'Text', text: /^Runs when a session starts \(only a new session\)\. What it prints goes to Claude$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Runs after a file edit, and can tell Claude what it found$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Runs when Claude sends a notification$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Runs when a helper agent finishes, and can send it back to work$/ })).toBeDefined()
+    // A matcher that names only file-editing tools counts as "after edits", however it is spelled.
+    expect(await ui.find({ type: 'Text', text: /^1 script after edits$/ })).toBeDefined()
+    await ui.press({ key: 'tab-mechanic' })
+    expect(await ui.find({ type: 'Button', key: 'refresh' })).toBeDefined()
+    await ui.press({ key: 'help' })
+    await ui.press({ key: 'tab-loop' })
+    await ui.unmount()
+  }
+})
+
+test('a rule Claude Code never applies is shown as having no effect, and still counted', async ($, on) => {
+  const m = machine(on)
+  m.edit(LOCAL, () => ({
+    permissions: {
+      deny: ['Read(**/.env)', 'mcp__github(create_issue)', 'Write(./.claude/**)'],
+      ask: ['Bash(gh *)'],
+      allow: ['Bash(gh pr view *)'],
+    },
+  }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // The count is the same 3 the tiles show; two of the three are named as doing nothing, with the reason.
+  expect(await ui.find({ type: 'Text', text: /^✕ Refused if Claude tries to · 3$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^any file named \.env in this project$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^no effect · 2$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^mcp__github\(create_issue\) · Write\(\.\/\.claude\/\*\*\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^→ Claude Code skips an MCP rule that has brackets · a path rule counts only when written as Edit\(…\), not Write\(…\)$/ })).toBeDefined()
+  // An allow rule an ask-first rule always beats is not listed as something Claude may do unasked.
+  expect(await ui.find({ type: 'Text', text: /^✓ Not asked if Claude tries to · 3$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^any command at all · git status$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^no effect · 1$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^→ an ask-first rule also matches, and asking wins$/ })).toBeDefined()
+  // Settings shows each rule as written, beside what it does or why it does nothing.
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-board' })
+  expect(await ui.find({ type: 'Text', text: /^no effect: Claude Code skips an MCP rule that has brackets$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^no effect: a path rule counts only when written as Edit\(…\), not Write\(…\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^read any file named \.env in this project$/ })).toBeDefined()
+  await ui.press({ key: 'tab-loop' })
+  await ui.unmount()
+})
+
+test('with every script switched off, no step says a script runs or can stop a tool', async ($, on) => {
+  const m = machine(on)
+  m.edit(LOCAL, () => ({ disableAllHooks: true }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  // One line per step: the two scripts are still there, and both are marked off.
+  expect(await term.find({ type: 'Text', text: /^↯2$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^2 off$/ })).toBeDefined()
+  await term.press({ key: 'help' })
+  expect((await term.findAll({ type: 'Text', text: /^Never runs: all scripts are switched off \(disableAllHooks\)$/ })).length).toBe(2)
+  expect(await term.find({ type: 'Text', text: /It can stop it/ })).toBeUndefined()
+  expect(await term.find({ type: 'Text', text: /^0 scripts can stop it · 0 blocked · 0 ask first · 2 allowed · 2 scripts never run$/ })).toBeDefined()
+  await term.press({ key: 'help' })
+  await term.press({ key: 'tab-breadboard' })
+  expect(await term.find({ type: 'Text', text: /^↯ 2 scripts set before a tool never run\. The Loop tab says why\.$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /before any rule is read/ })).toBeUndefined()
+  await term.press({ key: 'tab-board' })
+  expect((await term.findAll({ type: 'Text', text: /^Never runs: all scripts are switched off \(disableAllHooks\)$/ })).length).toBe(2)
+  await term.press({ key: 'tab-loop' })
+  await term.unmount()
+
+  // The drawing counts the pedals that run: none.
+  const desk = await $.ui.mount({ ...NARROW, surface: 'desktop' })
+  expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/2 before the tool \(0 pedals\)/)
+  await desk.unmount()
+})
+
+test('a script under a misspelt event, an unsupported "if" or a matcher that matches nothing says it never runs', async ($, on) => {
+  const m = machine(on)
+  m.edit(LOCAL, () => ({
+    hooks: {
+      SessionStrat: [{ hooks: [{ type: 'command', command: 'echo a' }] }],
+      Stop: [{ hooks: [{ type: 'command', command: 'echo b', if: 'Bash(git *)' }] }],
+      PreToolUse: [{ matcher: 'mcp__github', hooks: [{ type: 'command', command: 'echo c' }] }],
+    },
+  }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /^Never runs: Claude Code has no event called SessionStrat$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Never runs: an "if" condition isn't supported on Stop$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Never runs: its matcher mcp__github matches no tool$/ })).toBeDefined()
+  // The two scripts that do run still say what they can do.
+  expect((await ui.findAll({ type: 'Text', text: /^Runs before a command \(Bash\)\. It can stop it, change it, or approve what no rule covers$/ })).length).toBe(2)
+  // The finding sits under the script it is about, in "Other moments" too.
+  expect(await ui.find({ type: 'Text', text: /^▲ Unknown hook event "SessionStrat"$/ })).toBeDefined()
+  await ui.unmount()
+
+  // On a terminal each closed row counts its marks by kind: one risky and one worth a look on step 2.
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  expect((await term.findAll({ type: 'Text', text: /^↯\d+$/ })).map(t => t.text)).toEqual(['↯3', '↯1'])
+  expect((await term.findAll({ type: 'Text', text: /^[■▲]\d+$/ })).map(t => t.text)).toEqual(['■1', '▲1', '▲1', '▲1'])
+  expect((await term.findAll({ type: 'Text', text: /^\d+ off$/ })).map(t => t.text)).toEqual(['1 off', '1 off', '1 off'])
+  await term.unmount()
+})
+
+test('a call that was blocked or refused is not counted as a tool that ran', async ($, on) => {
+  machine(on)
+  on('tool.check', () => ({ decision: 'deny', rule: 'Bash(rm *)' }))
+  on('tool.call', () => ({ deny: 'Blocked by Bash(rm *)' }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  // The line fits the terminal's one row: the command is cut, the words and the count are not.
+  expect(await term.find({ type: 'Text', text: /^Bash rm -rf … was refused · 0 done$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /finished/ })).toBeUndefined()
+  // It stopped at the Gate, so that is the step shown as now.
+  expect(await term.find({ type: 'Text', text: /^● 2$/ })).toBeDefined()
+  await term.press({ key: 'help' })
+  expect(await term.find({ type: 'Text', text: /^no tools have run yet this session$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^Run 1$/ })).toBeUndefined()
+  await term.press({ key: 'help' })
+  // History counts it as blocked, and leaves it out of what ran.
+  await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-activity' })
+  expect(await term.find({ type: 'Text', text: /^✕ 1 blocked$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^What ran, by kind of action$/ })).toBeUndefined()
+  await term.press({ key: 'tab-loop' })
+  await term.unmount()
+
+  // The drawing has no "last action" and no tool count.
+  const desk = await $.ui.mount({ ...NARROW, surface: 'desktop' })
+  const pic = await desk.find({ type: 'Svg' })
+  expect(String(pic?.props.source)).not.toContain('last:')
+  expect(String(pic?.props.alt)).toMatch(/3 the tool runs, 4 after the tool/)
+  expect(String(pic?.props.alt)).toMatch(/Bash rm -rf build was refused · 0 tools so far this turn$/)
+  await desk.unmount()
+})
+
+test('once the history is full, every count says it covers the last 150 calls', async ($, on) => {
+  machine(on)
+  on('tool.check', () => ({ decision: 'allow', rule: 'Bash(git status)' }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 151; i += 1) await $.tool.call({ tool: 'Bash', command: 'git status' })
+
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  await term.press({ key: 'help' })
+  expect(await term.find({ type: 'Text', text: /^last 150 calls · Run 150$/ })).toBeDefined()
+  await term.press({ key: 'help' })
+  await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-activity' })
+  expect(await term.find({ type: 'Text', text: /^Last 150 tool calls$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^This session$/ })).toBeUndefined()
+  expect(await term.find({ type: 'Text', text: /^✓ 150 ran$/ })).toBeDefined()
+  await term.unmount()
+
+  const desk = await $.ui.mount({ ...NARROW, surface: 'desktop' })
+  const alts = (await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt))
+  expect(alts[0]).toMatch(/^The last 150 tool calls: 150 tool calls ran, 0 asked you first, 0 blocked\. The last 40 calls, oldest first: ran, /)
+  expect(alts[1]).toBe('Actions that ran in the last 150 tool calls, by class: Run 150.')
+  await desk.press({ key: 'tab-loop' })
+  await desk.unmount()
 })
 
 test('the Loop tab opens first: every hook sits on its beat, and the live beat follows Claude', async ($, on) => {
@@ -646,12 +843,12 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
       expect(await ui.find({ type: 'Text', text: /^■1$/ })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /^here$/ })).toBeUndefined()
       expect(await ui.find({ type: 'Text', text: /^↯ / })).toBeUndefined()
-      expect(await ui.find({ type: 'Text', text: /^↺ 2 to 4 repeat per tool\. \? Explain opens every step\.$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^↺ 2–4 repeat per tool · \? opens all$/ })).toBeDefined()
       // Explain opens every step.
       await ui.press({ key: 'help' })
       expect((await ui.findAll({ type: 'Text', text: /^here$/ })).length).toBe(5)
       expect(await ui.find({ type: 'Text', text: /^2 scripts can stop it · 0 blocked · 0 ask first · 2 allowed$/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: /^✓ Claude can freely · 2$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^✓ Not asked if Claude tries to · 2$/ })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: /^■ Hook script is missing: ~\/\.claude\/hooks\/last-week-guard\.sh$/ })).toBeDefined()
       expect((await ui.findAll({ type: 'Text', text: /^↯ / })).length).toBe(2)
       expect(await ui.find({ type: 'Text', text: /^Kinds of step$/ })).toBeDefined()
@@ -673,18 +870,18 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
     expect(classes).toEqual(['Receive', 'Gate', 'Act', 'Check', 'Hand back'])
     expect(await ui.find({ type: 'Text', text: /^2 scripts can stop it · 0 blocked · 0 ask first · 2 allowed$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^goes straight to Claude$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^no tools used yet this session$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^no tools have run yet this session$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^straight back to you$/ })).toBeDefined()
     // The Gate's numbers are spelled out: what Claude may do freely, and what each script does.
-    expect(await ui.find({ type: 'Text', text: /^✓ Claude can freely · 2$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^✓ Not asked if Claude tries to · 2$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^any command at all · git status$/ })).toBeDefined()
-    expect((await ui.findAll({ type: 'Text', text: /^Runs before a command \(Bash\), and can stop it$/ })).length).toBe(2)
+    expect((await ui.findAll({ type: 'Text', text: /^Runs before a command \(Bash\)\. It can stop it, change it, or approve what no rule covers$/ })).length).toBe(2)
     // A script that can't do its job says so right where it sits.
     expect(await ui.find({ type: 'Text', text: /^■ Hook script is missing: ~\/\.claude\/hooks\/last-week-guard\.sh$/ })).toBeDefined()
     // Explain adds what the class means and what a script there can do.
-    expect(await ui.find({ type: 'Text', text: /^A script here can stop the tool\. This is the only step that can\.$/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^A script here can stop the tool, change it, or approve what no rule covers\. No other step can stop a tool\.$/ })).toBeUndefined()
     await ui.press({ key: 'help' })
-    expect(await ui.find({ type: 'Text', text: /^A script here can stop the tool\. This is the only step that can\.$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^A script here can stop the tool, change it, or approve what no rule covers\. No other step can stop a tool\.$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Kinds of step$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Kinds of action \(inside Act\)$/ })).toBeDefined()
     await ui.press({ key: 'help' })
@@ -699,7 +896,8 @@ test('the Loop tab opens first: every hook sits on its beat, and the live beat f
   // A tool call moves the live beat; the band says so too.
   await $.tool.call({ tool: 'Bash', command: 'git status' })
   const ui = await $.ui.mount({ ...NARROW, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /^Bash git status finished · 1 tool so far this turn$/ })).toBeDefined()
+  // A terminal keeps the line on one row: the tool's own text is cut before the count is.
+  expect(await ui.find({ type: 'Text', text: /^Bash git status finished · 1 done$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^◀ now$/ })).toBeDefined()
   // The step Claude is on is the open one: Check, after the tool. The others stay one line.
   expect(await ui.find({ type: 'Text', text: /^result goes straight back$/ })).toBeDefined()
@@ -737,7 +935,7 @@ test('the drawn loop: a picture on Desktop, VS Code and phones, none on the term
     expect(source).not.toContain('class="now"') // Claude is waiting
     expect(source).not.toContain('script')
     expect(source).not.toContain('echo')
-    expect(String(pic?.props.alt)).toMatch(/^The loop: 1 you send a message; then for each tool, 2 before the tool \(2 pedals\)/)
+    expect(String(pic?.props.alt)).toMatch(/^The loop: 1 you send a message \(0 pedals\); then for each tool, 2 before the tool \(2 pedals\), 3 the tool runs, 4 after the tool \(0 pedals\); then 5 Claude finishes \(1 pedal\)\. Step classes: 1 Receive, 2 Gate, 3 Act, 4 Check, 5 Hand back\./)
     // The text rows stay under it, with the real commands.
     expect(await ui.find({ type: 'Text', text: /^↯ echo / })).toBeDefined()
     await ui.unmount()

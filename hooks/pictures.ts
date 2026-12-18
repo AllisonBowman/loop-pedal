@@ -219,9 +219,20 @@ export function stackAlt(layers: readonly StackLayer[]): string {
 // --- History: what happened to each tool call -------------------------------------
 
 export type Decision = 'allow' | 'ask' | 'deny'
-export type HistoryPicture = { ran: number; asked: number; blocked: number; recent: readonly Decision[] }
+export type HistoryPicture = {
+  ran: number
+  asked: number
+  blocked: number
+  recent: readonly Decision[]
+  /** Set when the counts cover only the last so-many calls, not the whole session. */
+  window?: number
+}
 
 const DECISION_TONE: Record<Decision, Tone> = { allow: 'ok', ask: 'ask', deny: 'no' }
+/** The narrowest a share of the bar is drawn, in px. */
+const BAR_MIN = 6
+/** How many of the latest calls the strip shows. */
+const STRIP_MAX = 40
 
 /** One call on the strip: a disc ran, a diamond asked, a square was blocked. */
 function pip(x: number, y: number, d: Decision): string {
@@ -241,13 +252,17 @@ export function historySvg(p: HistoryPicture): string {
   parts.push(`<rect class="track" x="${bx}" y="14" width="${bw}" height="14" rx="7"/>`)
   if (total > 0) {
     parts.push(`<clipPath id="bar"><rect x="${bx}" y="14" width="${bw}" height="14" rx="7"/></clipPath><g clip-path="url(#bar)">`)
+    // Every outcome that happened keeps a sliver wide enough to see; the widest gives up the room.
+    const shown = counts.filter(([, n]) => n > 0)
+    const widths = shown.map(([, n]) => Math.max(BAR_MIN, (bw * n) / total))
+    const over = widths.reduce((a, w) => a + w, 0) - bw
+    if (over > 0) widths[widths.indexOf(Math.max(...widths))]! -= over
     let x = bx
-    for (const [d, n] of counts) {
-      if (!n) continue
-      const w = r1((bw * n) / total)
+    shown.forEach(([d], i) => {
+      const w = r1(widths[i]!)
       parts.push(`<rect class="${DECISION_TONE[d]}" x="${r1(x)}" y="14" width="${w}" height="14"/>`)
       x += w
-    }
+    })
     parts.push('</g>')
   }
   counts.forEach(([d, n, word], i) => {
@@ -256,8 +271,8 @@ export function historySvg(p: HistoryPicture): string {
     parts.push(`<text class="num" x="${x + 12}" y="51">${n}</text>`)
     parts.push(`<text class="s" x="${x + 16 + String(n).length * 9}" y="50">${word}</text>`)
   })
-  // The last calls in order, oldest on the left.
-  const recent = p.recent.slice(-40)
+  // The last calls in order: oldest first, read left to right and then down, like text.
+  const recent = p.recent.slice(-STRIP_MAX)
   const perRow = 20
   const rows = Math.max(1, Math.ceil(recent.length / perRow))
   const top = 72
@@ -265,14 +280,22 @@ export function historySvg(p: HistoryPicture): string {
     parts.push(`<text class="s" x="${W / 2}" y="${top + 6}" text-anchor="middle">No tool calls yet this session</text>`)
   } else {
     recent.forEach((d, i) => parts.push(pip(bx + 8 + (i % perRow) * 16, top + Math.floor(i / perRow) * 18, d)))
-    parts.push(`<text class="xs" x="${bx}" y="${top + rows * 18 + 6}">oldest</text>`)
-    parts.push(`<text class="xs" x="${W - bx}" y="${top + rows * 18 + 6}" text-anchor="end">newest</text>`)
+    // One caption for the whole strip. A word under one end would sit under the wrong call once the strip wraps.
+    parts.push(`<text class="xs" x="${bx}" y="${top + rows * 18 + 6}">oldest first, left to right</text>`)
+    parts.push(`<text class="xs" x="${W - bx}" y="${top + rows * 18 + 6}" text-anchor="end">last ${plural(recent.length, 'call')}</text>`)
   }
   return doc(top + rows * 18 + (recent.length ? 18 : 10), parts)
 }
 
+const DECISION_WORD: Record<Decision, string> = { allow: 'ran', ask: 'asked', deny: 'blocked' }
+
+/** "This session", or "The last 150 tool calls" once older calls have dropped off the list. */
+const scopeWords = (window: number | undefined): string => (window && int(window) > 0 ? `The last ${plural(int(window), 'tool call')}` : 'This session')
+
 export function historyAlt(p: HistoryPicture): string {
-  return `This session: ${plural(int(p.ran), 'tool call')} ran, ${int(p.asked)} asked you first, ${int(p.blocked)} blocked.`
+  const recent = p.recent.slice(-STRIP_MAX).flatMap(d => (Object.hasOwn(DECISION_WORD, d) ? [DECISION_WORD[d]] : []))
+  const order = recent.length ? ` The last ${plural(recent.length, 'call')}, oldest first: ${recent.join(', ')}.` : ''
+  return `${scopeWords(p.window)}: ${plural(int(p.ran), 'tool call')} ran, ${int(p.asked)} asked you first, ${int(p.blocked)} blocked.${order}`
 }
 
 // --- To check: how many of each kind ----------------------------------------------
@@ -306,7 +329,9 @@ export function checksAlt(p: ChecksPicture): string {
 
 // --- Presets: where each one moves the dial -----------------------------------------
 
-export type PresetState = 'on' | 'off'
+/** `partial`: switched on, but some of its rules are no longer in the settings file. */
+export type PresetState = 'on' | 'off' | 'partial'
+const PRESET_WORD: Record<PresetState, string> = { on: 'on', off: 'off', partial: 'rules missing' }
 export type DialPicture = { careful: PresetState; away: PresetState; sprint: PresetState }
 
 export function dialSvg(p: DialPicture): string {
@@ -329,17 +354,23 @@ export function dialSvg(p: DialPicture): string {
     ['Sprint', p.sprint, x2 - 44, 'ok'],
   ]
   for (const [name, state, px, tone] of pins) {
+    // Three looks, so a preset that lost rules never reads as fully on: a
+    // filled pin with a tick (on), a hollow red pin with a bar (rules missing), a hollow grey pin (off).
     const isOn = state === 'on'
-    parts.push(`<line class="line ${isOn ? `${tone}-l` : 'mute-l'}" x1="${px}" y1="${y - 26}" x2="${px}" y2="${y - 9}"/>`)
-    parts.push(isOn ? `<circle class="${tone}" cx="${px}" cy="${y}" r="9"/><path class="ink" transform="translate(${px} ${y})" d="M-4 0l3 3.2l5-6.2"/>` : `<circle class="hollow mute-l" cx="${px}" cy="${y}" r="8"/>`)
-    parts.push(`<text class="t${isOn ? ` ${tone}-t` : ''}" x="${px}" y="${y - 44}" text-anchor="middle">${name}</text>`)
-    parts.push(`<text class="xs" x="${px}" y="${y - 31}" text-anchor="middle">${isOn ? 'on' : 'off'}</text>`)
+    const isPartial = state === 'partial'
+    parts.push(`<line class="line ${isOn ? `${tone}-l` : isPartial ? 'no-l' : 'mute-l'}" x1="${px}" y1="${y - 26}" x2="${px}" y2="${y - 9}"/>`)
+    if (isOn) parts.push(`<circle class="${tone}" cx="${px}" cy="${y}" r="9"/><path class="ink" transform="translate(${px} ${y})" d="M-4 0l3 3.2l5-6.2"/>`)
+    else if (isPartial) parts.push(`<circle class="hollow no-l" cx="${px}" cy="${y}" r="8"/><rect class="no" x="${px - 1}" y="${y - 5}" width="2" height="6" rx="1"/><circle class="no" cx="${px}" cy="${y + 4}" r="1.2"/>`)
+    else parts.push(`<circle class="hollow mute-l" cx="${px}" cy="${y}" r="8"/>`)
+    parts.push(`<text class="t${isOn ? ` ${tone}-t` : isPartial ? ' no-t' : ''}" x="${px}" y="${y - 44}" text-anchor="middle">${name}</text>`)
+    parts.push(`<text class="xs${isPartial ? ' no-t' : ''}" x="${px}" y="${y - 31}" text-anchor="middle">${PRESET_WORD[isOn ? 'on' : isPartial ? 'partial' : 'off']}</text>`)
   }
   return doc(112, parts)
 }
 
 export function dialAlt(p: DialPicture): string {
-  return `Presets on a scale from Claude asks more to asks less: Careful (${p.careful}) and Away (${p.away}) make Claude ask more; Sprint (${p.sprint}) makes it ask less.`
+  const word = (s: PresetState): string => (s === 'on' ? 'on' : s === 'partial' ? 'on, but some of its rules are missing' : 'off')
+  return `Presets on a scale from Claude asks more to asks less: Careful (${word(p.careful)}) and Away (${word(p.away)}) make Claude ask more; Sprint (${word(p.sprint)}) makes it ask less.`
 }
 
 // --- History: what kind of action each tool call was -------------------------------
@@ -363,7 +394,9 @@ export function actsSvg(t: ActTally): string {
   return doc(Math.max(1, rows.length) * 22 + (rows.length ? 22 : 30), parts)
 }
 
-export function actsAlt(t: ActTally): string {
+/** `window`: set when the tally covers only the last so-many calls. */
+export function actsAlt(t: ActTally, window?: number): string {
   const rows = ACT_CLASSES.filter(c => int(t[c]) > 0).map(c => `${ACT_INFO[c].name} ${int(t[c])}`)
-  return rows.length ? `Actions this session by class: ${rows.join(', ')}.` : 'No actions yet this session.'
+  const scope = window && int(window) > 0 ? `in the last ${plural(int(window), 'tool call')}` : 'this session'
+  return rows.length ? `Actions that ran ${scope}, by class: ${rows.join(', ')}.` : 'No actions yet this session.'
 }

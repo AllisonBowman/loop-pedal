@@ -58,7 +58,7 @@ import {
   suggestions,
 } from './engine'
 import type { Applied, FrictionCount, HookItem, Item, Layer, PhoneKey, Source, UndoOp } from './engine'
-import { PEDAL_BEAT, checkName, checkPedal, describeHooksOp, invertHooksOp, loopFindings, loopHooks, missingPedals, parseHooksOp, parseLoop, pedalOfHook, pedalText, playLoop, sanitisePlayRecord, stopLoop, suggestPedals, toHook } from './loop'
+import { checkName, checkPedal, describeHooksOp, invertHooksOp, loopFindings, loopHooks, missingPedals, parseHooksOp, parseLoop, pedalOfHook, pedalText, playLoop, sanitisePlayRecord, stopLoop, suggestPedals, toHook } from './loop'
 import type { HooksOp, Pedal, PlayRecord } from './loop'
 import { loopAlt, loopSvg } from './loopsvg'
 import type { LoopPicture, PictureBeat } from './loopsvg'
@@ -66,7 +66,7 @@ import { ACT_CLASSES, ACT_INFO, STEP_CLASS, STEP_CLASSES, STEP_INFO, actClassOf,
 import type { BeatSetup, StepBeat, StepClass } from './ontology'
 import { LIST_OUTCOME, explainHook, explainRule, firstFew, groupEffects } from './explain'
 import { actsAlt, actsSvg, checksAlt, checksSvg, decideAlt, decideSvg, dialAlt, dialSvg, historyAlt, historySvg, setupAlt, setupSvg, stackAlt, stackSvg } from './pictures'
-import type { StackLayer } from './pictures'
+import type { PresetState, StackLayer } from './pictures'
 
 type $T = EngineInterface
 type Els = ElementTable
@@ -98,6 +98,8 @@ let signature = ''
  * only by the views that draw builds, with no await in between.
  */
 let drawsPictures = false
+/** The surfaces known to draw an Svg. Any other, a new one included, gets the coloured rows. */
+const PICTURE_SURFACES: ReadonlySet<string> = new Set(['desktop', 'vscode', 'mobile'])
 
 type Paths = { root: string; projectRoot: string; home: string; files: Record<'user' | 'project' | 'local', string> }
 
@@ -1004,7 +1006,8 @@ async function recordOutcome($: $T, id: string, outcome: 'ran' | 'refused'): Pro
 // - Every tab opens with one line saying what it is for.
 // - Plain names first, with the real term once in brackets ("Blocked (deny)"),
 //   because that is the word you will meet in the files.
-// - Any plain label sits next to the exact rule or command it stands for.
+// - The Settings tab shows every rule and command exactly as written; the
+//   other tabs say in plain words what they cause.
 // - Colours are Claude Code's own theme keys (claude, success, warning,
 //   error, suggestion), so the board looks like part of the app in the
 //   terminal and in the Desktop app.
@@ -1070,6 +1073,8 @@ const SEV_COLOR = { high: 'error', warn: 'warning', info: 'suggestion' } as cons
 const SEV_MARK = { high: '■', warn: '▲', info: '●' } as const
 
 type ListName = 'allow' | 'ask' | 'deny'
+/** A rule, the list it is in, and the settings file it comes from (which decides where a /path starts). */
+type EffectRule = { list: ListName; rule: string; source?: Source }
 const LIST_WORD: Record<ListName, string> = { allow: 'Runs without asking', ask: 'Asks you first', deny: 'Blocked' }
 const LIST_COLOR: Record<ListName, string> = { allow: 'success', ask: 'warning', deny: 'error' }
 const LIST_MARK: Record<ListName, string> = { allow: '✓', ask: '?', deny: '✕' }
@@ -1210,14 +1215,28 @@ const BEAT_OF_EVENT: Record<string, LoopBeat> = {
 
 const PHASE_BEAT: Record<Live['phase'], LoopBeat | null> = { idle: null, prompt: 'prompt', before: 'before', tool: 'tool', after: 'after', finish: 'finish' }
 
-function liveLine(live: Live): string {
-  const what = `${live.tool} ${live.subject}`.trim()
-  const so = `${plural(live.laps, 'tool')} so far this turn`
+/** Whether a recorded call went on to run: let through, or asked and answered yes. */
+const didRun = (r: ActivityRow): boolean => r.decision === 'allow' || (r.decision === 'ask' && r.outcome === 'ran')
+
+/** The history holds this many calls at most; once it is full the counts are of the last so-many, not the session. */
+const windowOf = (acts: readonly ActivityRow[]): number | undefined => (acts.length >= ACTIVITY_MAX ? ACTIVITY_MAX : undefined)
+
+/**
+ * One line on where Claude is. `max`: the columns it has on a terminal, where
+ * it must stay on one row: the tail is shorter, and the tool's own text is
+ * what gets cut, so the count always survives.
+ */
+function liveLine(live: Live, max?: number): string {
+  const tail = max === undefined ? ` · ${plural(live.laps, 'tool')} so far this turn` : ` · ${live.laps} done`
+  const fit = (before: string, after: string): string => {
+    const what = `${live.tool} ${live.subject}`.trim()
+    return `${before}${max === undefined ? what : cut(what, max - before.length - after.length)}${after}`
+  }
   if (live.phase === 'prompt') return 'Claude is working on your message.'
-  if (live.phase === 'before') return `Checking ${what} · ${so}`
-  if (live.phase === 'tool') return `Running ${what} · ${so}`
-  if (live.phase === 'after') return `${what} finished · ${so}`
-  if (live.phase === 'finish') return `Claude finished after ${plural(live.laps, 'tool')}. Waiting for you.`
+  if (live.phase === 'before') return live.refused ? fit('', ` was refused${tail}`) : fit('Checking ', tail)
+  if (live.phase === 'tool') return fit('Running ', tail)
+  if (live.phase === 'after') return fit('', ` finished${tail}`)
+  if (live.phase === 'finish') return max === undefined ? `Claude finished after ${plural(live.laps, 'tool')}. Waiting for you.` : `Finished after ${plural(live.laps, 'tool')}.`
   return 'Waiting for your next message.'
 }
 
@@ -1238,38 +1257,96 @@ function loopOf(hk: HookItem, playing: Record<string, SnapshotPlaying>): { pedal
  * action with the things it names, and why they matter. A count says how
  * many; this says what happens because of them.
  */
-function Effects(els: Els, key: string, rules: readonly { list: ListName; rule: string }[], max: number, indent = 0) {
+function Effects(els: Els, key: string, rules: readonly EffectRule[], max: number, indent = 0, ctx: { gates?: number; mode?: string } = {}) {
   const { Box, Text } = els
   const groups = groupEffects(rules)
-  if (groups.length === 0) return <Text key={key} dimColor>No rules, so the mode decides every time.</Text>
+  if (groups.length === 0) return <Text key={key} dimColor>{ctx.gates ? 'No rules. Scripts set before a tool run first; then the mode decides.' : 'No rules, so the mode decides.'}</Text>
+  // What a blocking or ask-first rule does not cover, said once for the block, between those lists and the allowed one.
+  const caveats = [...new Set(groups.flatMap(g => (g.caveat ? [g.caveat] : [])))].map((c, i) => <Text key={`${key}-caveat-${i}`} dimColor>{`· ${c}`}</Text>)
   return (
     <Box key={key} flexDirection="column" paddingLeft={indent}>
-      {(['deny', 'ask', 'allow'] as const).flatMap(list => {
+      {(['deny', 'ask', 'caveats', 'allow'] as const).flatMap(list => {
+        if (list === 'caveats') return caveats
         const mine = groups.filter(g => g.list === list)
         if (mine.length === 0) return []
         const n = mine.reduce((a, g) => a + g.count, 0)
         return [
           <Text key={`${key}-${list}`} color={LIST_COLOR[list]} bold>{`${LIST_MARK[list]} ${LIST_OUTCOME[list]} · ${n}`}</Text>,
-          ...mine.map(g => (
-            <Box key={`${key}-${list}-${g.act}-${g.verb}`} flexDirection="column" paddingLeft={2}>
-              <Box flexDirection="row" columnGap={1}>
-                <Text bold>{g.verb}</Text>
-                <Box flexShrink={1}>
-                  <Text>{firstFew(g.targets, max)}</Text>
+          // Only the mode the files start in is known here, so this is said of that mode, not of now.
+          ...(list === 'ask' && ctx.mode === 'dontAsk' ? [<Text key={`${key}-ask-mode`} dimColor>{"  Your files start in Don't ask mode, where these are refused, not asked."}</Text>] : []),
+          ...mine.map(g =>
+            g.dead ? (
+              // Rules Claude Code never applies: still counted above, and shown as written with the reason.
+              <Box key={`${key}-${list}-dead`} flexDirection="column" paddingLeft={2}>
+                <Box flexDirection="row" columnGap={1}>
+                  <Text bold color="warning">{`no effect · ${g.count}`}</Text>
+                  <Box flexShrink={1}>
+                    <Text>{firstFew(g.targets, max)}</Text>
+                  </Box>
                 </Box>
+                <Text dimColor>{`→ ${firstFew(g.whys, 3)}`}</Text>
               </Box>
-              {g.whys.length ? <Text dimColor>{`→ ${firstFew(g.whys, 3)}`}</Text> : null}
-            </Box>
-          )),
+            ) : (
+              <Box key={`${key}-${list}-${g.act}-${g.verb}`} flexDirection="column" paddingLeft={2}>
+                <Box flexDirection="row" columnGap={1}>
+                  <Text bold>{g.verb}</Text>
+                  <Box flexShrink={1}>
+                    <Text>{firstFew(g.targets, max)}</Text>
+                  </Box>
+                </Box>
+                {g.whys.length ? <Text dimColor>{`→ ${firstFew(g.whys, 3)}`}</Text> : null}
+              </Box>
+            ),
+          ),
         ]
       })}
     </Box>
   )
 }
 
-/** Every permission rule in the snapshot, with the list it is in. */
-function rulesOf(snap: Snapshot): { list: ListName; rule: string }[] {
-  return itemsOf(snap).flatMap(i => (i.kind === 'rule' ? [{ list: i.list, rule: i.rule }] : []))
+/** Every permission rule in the snapshot, with the list it is in and the file it comes from. */
+function rulesOf(snap: Snapshot): EffectRule[] {
+  return itemsOf(snap).flatMap(i => (i.kind === 'rule' ? [{ list: i.list, rule: i.rule, source: i.source }] : []))
+}
+
+/** Tool events: the ones whose matcher picks tools. */
+const TOOL_EVENTS: ReadonlySet<string> = new Set(['PreToolUse', 'PermissionRequest', 'PostToolUse', 'PostToolUseFailure'])
+
+/**
+ * Why a script set in the files never runs, in a few words, or undefined when
+ * it does. Read from the same findings the To check tab lists, so the two
+ * never disagree.
+ */
+function neverOf(hk: HookItem, findings: Snapshot['findings']): string | undefined {
+  const has = (id: string) => findings.some(f => f.id === id)
+  // disableAllHooks in your own files leaves the organisation's hooks running.
+  if (hk.source !== 'policy' && has('disable-all-hooks')) return 'all scripts are switched off (disableAllHooks)'
+  if (has(`event:${hk.id}`)) return `Claude Code has no event called ${hk.event}`
+  if (has(`if:${hk.id}`)) return `an "if" condition isn't supported on ${hk.event}`
+  if (TOOL_EVENTS.has(hk.event) && has(`mcpmatch:${hk.id}`)) return `its matcher ${hk.matcher} matches no tool`
+  return undefined
+}
+
+/** A matcher that names only file-editing tools, such as Edit|Write: a plain list, every name a change. */
+function isEditOnly(matcher: string): boolean {
+  const m = matcher.trim()
+  if (!/^[A-Za-z0-9_|]+$/.test(m)) return false
+  const tools = m.split('|').filter(Boolean)
+  return tools.length > 0 && tools.every(t => actClassOf(t) === 'change')
+}
+
+/** The marks a closed row carries for its scripts: one per severity, and how many never run. */
+function Marks(els: Els, key: string, pedals: HookItem[], findings: Snapshot['findings']) {
+  const { Text } = els
+  const flagged = findings.filter(f => f.severity !== 'info' && pedals.some(hk => f.itemIds.includes(hk.id)))
+  const off = pedals.filter(hk => neverOf(hk, findings)).length
+  return [
+    ...(['high', 'warn'] as const).flatMap(sev => {
+      const n = flagged.filter(f => f.severity === sev).length
+      return n ? [<Text key={`${key}-${sev}`} color={SEV_COLOR[sev]}>{`${SEV_MARK[sev]}${n}`}</Text>] : []
+    }),
+    ...(off ? [<Text key={`${key}-off`} color="warning">{`${off} off`}</Text>] : []),
+  ]
 }
 
 /** Theme colour for each step class, so the same class looks the same everywhere. */
@@ -1306,9 +1383,10 @@ function PedalRows(els: Els, beat: string, pedals: HookItem[], width: number, pl
     const pedal = pedalOfHook({ event: hk.event, matcher: hk.matcher, handler: hk.handler })
     const what = mine ? (mine.pedal.kind === 'run' ? `run ${mine.pedal.command}` : `remind Claude "${mine.pedal.note}"`) : describeItem(hk).split('→ ').slice(1).join('→ ')
     const where = mine ? `loop "${mine.name}"` : `${hk.matcher && hk.matcher !== '*' && BEAT_OF_EVENT[hk.event] !== 'finish' ? `for ${hk.matcher} · ` : ''}${plainName(hk.source)}`
+    const never = neverOf(hk, findings)
     return (
       <Box key={`${beat}-${hk.id}`} flexDirection="column" paddingLeft={4}>
-        <Text bold>{explainHook({ event: hk.event, matcher: hk.matcher, isNote: pedal?.kind === 'remind', isPedal: pedal !== null })}</Text>
+        <Text bold color={never ? 'warning' : undefined}>{explainHook({ event: hk.event, matcher: hk.matcher, isNote: pedal?.kind === 'remind', isPedal: pedal !== null, never })}</Text>
         <Text color={mine ? 'claude' : undefined}>{cut(`↯ ${what}`, Math.max(40, width * 2))}</Text>
         <Text dimColor>{cut(`  ${where}`, Math.max(40, width * 2))}</Text>
         {findings.filter(f => f.severity !== 'info' && f.itemIds.includes(hk.id)).map(f => (
@@ -1325,14 +1403,13 @@ function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live,
   // Closed: the whole step on one line, so the loop fits a small terminal.
   if (!open && beat !== 'other') {
     const cls = STEP_CLASS[beat]
-    const flagged = findings.filter(f => f.severity !== 'info' && pedals.some(hk => f.itemIds.includes(hk.id)))
     return (
       <Box key={`beat-${beat}`} flexDirection="row" columnGap={1} flexWrap="wrap">
         <Text bold>{`○ ${n}`}</Text>
         <Text bold>{label}</Text>
         <Text color={CLASS_COLOR[cls]}>{STEP_INFO[cls].name}</Text>
         {pedals.length ? <Text dimColor>{`↯${pedals.length}`}</Text> : null}
-        {flagged.length ? <Text color={SEV_COLOR[flagged[0]!.severity]}>{`${SEV_MARK[flagged[0]!.severity]}${flagged.length}`}</Text> : null}
+        {Marks(els, `marks-${beat}`, pedals, findings)}
       </Box>
     )
   }
@@ -1359,20 +1436,34 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   // What each step does here: built from this project's own rules and scripts.
   const rules = setupCounts(snap.layers as Layer[])
   const isNote = (hk: HookItem) => pedalOfHook({ event: hk.event, matcher: hk.matcher, handler: hk.handler })?.kind === 'remind'
+  // A script that never runs does nothing on its step, so it is counted apart.
+  const runs = (hk: HookItem) => neverOf(hk, snap.findings) === undefined
   const setupOf = (beat: LoopBeat): BeatSetup => {
-    const hs = on(beat)
-    return { scripts: hs.length, notes: hs.filter(isNote).length, editOnly: hs.filter(hk => hk.matcher === PEDAL_BEAT['after-edit'].matcher).length, deny: rules.deny, ask: rules.ask, allow: rules.allow }
+    const hs = on(beat).filter(runs)
+    return { scripts: hs.length, notes: hs.filter(isNote).length, editOnly: hs.filter(hk => isEditOnly(hk.matcher)).length, deny: rules.deny, ask: rules.ask, allow: rules.allow }
   }
-  const tally = tallyActs(acts.map(r => r.tool))
+  const offPart = (beat: LoopBeat): string[] => {
+    const off = on(beat).length - on(beat).filter(runs).length
+    return off ? [`${plural(off, 'script')} never ${off === 1 ? 'runs' : 'run'}`] : []
+  }
+  // The Act step counts what ran, not what was tried: a blocked or refused call did nothing.
+  const ran = acts.filter(didRun)
+  const tally = tallyActs(ran.map(r => r.tool))
   const used = ACT_CLASSES.filter(c => tally[c] > 0).map(c => `${ACT_INFO[c].name} ${tally[c]}`)
-  const here = (beat: StepBeat): string[] => (beat === 'tool' ? (used.length ? used : ['no tools used yet this session']) : hereParts(beat, setupOf(beat)))
-  const lastAct = live.tool ? actClassOf(live.tool) : null
+  const span = windowOf(acts)
+  const here = (beat: StepBeat): string[] =>
+    beat === 'tool' ? (used.length ? [...(span ? [`last ${span} calls`] : []), ...used] : ['no tools have run yet this session']) : [...hereParts(beat, setupOf(beat)), ...offPart(beat)]
+  const lastRan = ran[ran.length - 1]
+  const lastAct = lastRan ? actClassOf(lastRan.tool) : null
   const gateRules = rulesOf(snap)
+  const fx = { gates: on('before').filter(hk => hk.event === 'PreToolUse' && runs(hk)).length, mode: startingMode(snap.layers as Layer[]).mode }
   // On a terminal only the step Claude is on is open; Explain opens them all.
   // A terminal with Explain off: no blank rows, so the header and every step fit about ten rows.
+  // Once Claude has finished, every step closes again: the last one is not left open while you wait.
   const tight = !drawsPictures && !help
-  const isOpen = (beat: LoopBeat) => help || PHASE_BEAT[live.phase] === beat
-  const lastTool = live.tool ? `Last: ${cut(`${live.tool} ${live.subject}`.trim(), Math.max(16, width - 14))}` : 'Read, edit, run a command, search…'
+  const isOpen = (beat: LoopBeat) => help || (live.phase !== 'finish' && PHASE_BEAT[live.phase] === beat)
+  // The note under "The tool runs": the kind of action and the call, cut as one line to the room it has.
+  const actNote = lastRan && lastAct ? cut(`${ACT_INFO[lastAct].name} · Last: ${`${lastRan.tool} ${lastRan.subject}`.trim()}`, Math.max(16, width - 4)) : 'Read, edit, run a command, search…'
   // The drawn loop, on the surfaces that draw an Svg; the rows below stay for the details.
   const Svg = drawsPictures && 'Svg' in els ? els.Svg : null
   let picture = null
@@ -1380,7 +1471,8 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
     const beats: PictureBeat[] = ['start', 'prompt', 'before', 'after', 'finish']
     const pic: LoopPicture = { now: PHASE_BEAT[live.phase] as PictureBeat | null, counts: {}, looped: {}, laps: live.laps, act: lastAct }
     for (const b of beats) {
-      const hs = on(b)
+      // The drawing counts the pedals that run; one that never runs is listed below with the reason.
+      const hs = on(b).filter(runs)
       pic.counts[b] = hs.length
       pic.looped[b] = hs.some(hk => loopOf(hk, snap.playing) !== null)
     }
@@ -1394,7 +1486,7 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
     <Box flexDirection="column">
       <Box flexDirection="row" columnGap={1} flexWrap="wrap" marginTop={tight ? 0 : 1}>
         <Text color={live.phase === 'idle' || live.phase === 'finish' ? undefined : 'claude'} bold>{live.phase === 'idle' || live.phase === 'finish' ? '○' : '●'}</Text>
-        <Text>{liveLine(live)}</Text>
+        <Text>{tight ? liveLine(live, Math.max(24, width - 2)) : liveLine(live)}</Text>
       </Box>
       {picture}
       {picture ? (
@@ -1403,8 +1495,8 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
             <Box key={`on-${beat}`} flexDirection="column" marginBottom={1}>
               <Text bold color={PHASE_BEAT[live.phase] === beat ? 'claude' : undefined}>{`${n} ${label}`}</Text>
               {StepFacts(els, beat as StepBeat, here(beat as StepBeat), help)}
-              {beat === 'before' ? Effects(els, 'gate-effects', gateRules, help ? 12 : 4) : null}
-              {beat === 'tool' && lastAct ? <Text dimColor>{cut(`last: ${ACT_INFO[lastAct].name} · ${live.tool} ${live.subject}`.trim(), Math.max(40, width * 2))}</Text> : null}
+              {beat === 'before' ? Effects(els, 'gate-effects', gateRules, help ? 12 : 4, 0, fx) : null}
+              {beat === 'tool' && lastRan && lastAct ? <Text dimColor>{cut(`last: ${ACT_INFO[lastAct].name} · ${lastRan.tool} ${lastRan.subject}`.trim(), Math.max(40, width * 2))}</Text> : null}
               {on(beat).length ? PedalRows(els, beat, on(beat), width, snap.playing, snap.findings) : null}
             </Box>
           ))}
@@ -1413,12 +1505,12 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
         <Box flexDirection="column" marginTop={tight ? 0 : 1}>
           {on('start').length ? BeatRow(els, 0, 'start', 'When a session starts', live, on('start'), width, undefined, snap.playing, here('start'), help, snap.findings, null, isOpen('start')) : null}
           {BeatRow(els, 1, 'prompt', 'You send a message', live, on('prompt'), width, undefined, snap.playing, here('prompt'), help, snap.findings, null, isOpen('prompt'))}
-          {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width, undefined, snap.playing, here('before'), help, snap.findings, Effects(els, 'gate-effects', gateRules, help ? 12 : 4, 4), isOpen('before'))}
-          {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width, lastAct ? `${ACT_INFO[lastAct].name} · ${lastTool}` : lastTool, {}, here('tool'), help, [], null, isOpen('tool'))}
+          {BeatRow(els, 2, 'before', 'Before a tool runs', live, on('before'), width, undefined, snap.playing, here('before'), help, snap.findings, Effects(els, 'gate-effects', gateRules, help ? 12 : 4, 4, fx), isOpen('before'))}
+          {BeatRow(els, 3, 'tool', 'The tool runs', live, [], width, actNote, {}, here('tool'), help, [], null, isOpen('tool'))}
           {BeatRow(els, 4, 'after', 'After a tool runs', live, on('after'), width, undefined, snap.playing, here('after'), help, snap.findings, null, isOpen('after'))}
           {tight ? null : <Text dimColor>{'  ↺ 2 to 4 repeat for each tool'}</Text>}
           {BeatRow(els, 5, 'finish', 'Claude finishes', live, on('finish'), width, undefined, snap.playing, here('finish'), help, snap.findings, null, isOpen('finish'))}
-          {help ? null : <Text dimColor>↺ 2 to 4 repeat per tool. ? Explain opens every step.</Text>}
+          {help ? null : <Text dimColor>↺ 2–4 repeat per tool · ? opens all</Text>}
         </Box>
       )}
       {other.length ? (
@@ -1426,8 +1518,11 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
           {SectionTitle(els, 'other-title', 'Other moments')}
           {other.map(hk => (
             <Box key={`other-${hk.id}`} flexDirection="column">
-              <Text>{`  ${EVENT_WORD[hk.event] ?? hk.event} (${hk.event})`}</Text>
-              {drawsPictures || help ? PedalRows(els, `other-${hk.event}`, [hk], width) : null}
+              <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+                <Text>{`  ${EVENT_WORD[hk.event] ?? hk.event} (${hk.event})`}</Text>
+                {tight ? Marks(els, `marks-other-${hk.id}`, [hk], snap.findings) : null}
+              </Box>
+              {tight ? null : PedalRows(els, `other-${hk.event}`, [hk], width, {}, snap.findings)}
             </Box>
           ))}
         </Box>
@@ -1570,6 +1665,10 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
   const modeInfo = MODE_TEXT[mode.mode] ?? { name: mode.mode, text: "a mode Breadboard doesn't know yet" }
   const toCheck = snap.findings.filter(f => f.severity !== 'info').length
   const onNames = Object.keys(snap.profiles).map(id => PROFILES.find(p => p.id === id)?.name ?? id)
+  // Scripts set before a tool: the ones that run, and the ones that never do.
+  const gateItems = itemsOf(snap).filter((i): i is HookItem => i.kind === 'hook' && i.event === 'PreToolUse')
+  const gatesOff = gateItems.filter(hk => neverOf(hk, snap.findings)).length
+  const gates = gateItems.length - gatesOff
 
   // 1. Right now: the setup as four numbers. Tiles where a picture is drawn, one coloured row in the terminal.
   const setup = { allow: all.allow, ask: all.ask, deny: all.deny, scripts: all.hooks, toCheck }
@@ -1591,14 +1690,14 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
         {toCheck ? <Button key="go-check" label="Show me" onPress={() => goTo($, 'lint')} /> : null}
       </Box>
       <Box flexDirection="row" columnGap={1} flexWrap="wrap">
-        <Text dimColor>Mode</Text>
+        <Text dimColor>Files start in</Text>
         <Text bold>{modeInfo.name}</Text>
         <Text dimColor>·</Text>
         <Text dimColor>Presets</Text>
         <Text bold={onNames.length > 0} dimColor={onNames.length === 0}>{onNames.length ? onNames.join(', ') : 'none'}</Text>
       </Box>
-      <Text dimColor>{`When no rule matches, ${modeInfo.name} ${modeInfo.text}.`}</Text>
-      {help ? <Text dimColor>{`${modeInfo.name} is the mode your files start in. The mode you're in right now shows under the prompt, and you can switch it any time.`}</Text> : null}
+      <Text dimColor>{`${modeInfo.name}, when no rule matches: ${modeInfo.text}.`}</Text>
+      <Text dimColor>{`That is the mode your files start in. The mode you're in right now shows under the prompt${help ? ', and you can switch it any time' : ''}.`}</Text>
     </Box>
   )
 
@@ -1616,11 +1715,11 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
 
   // 3. How one action gets decided: the real order Claude Code checks in.
   const steps: [string, string, string, string, string][] = [
-    ['↯', 'claude', `Scripts that run before a tool (hooks) · ${all.gateHooks}`, 'Any one of them can stop the action.', 'step-hooks'],
+    ['↯', 'claude', `Scripts that run before a tool (hooks) · ${all.gateHooks}`, 'Any one of them can stop the action or change it. One that approves it skips the question only when no blocking or ask-first rule matches.', 'step-hooks'],
     ['✕', 'error', `Blocked list (deny) · ${all.deny}`, 'A match stops it. Nothing below can undo that.', 'step-deny'],
     ['?', 'warning', `Ask-first list (ask) · ${all.ask}`, 'A match asks you, even if an allow rule also matches.', 'step-ask'],
     ['✓', 'success', `Allowed list (allow) · ${all.allow}`, 'A match runs it without asking.', 'step-allow'],
-    ['○', 'subtle', 'Nothing matched', `The mode you're in decides. ${modeInfo.name}, the one your files start in, ${modeInfo.text}.`, 'step-mode'],
+    ['○', 'subtle', 'Nothing matched', `The mode you're in decides. Your files start in ${modeInfo.name}: ${modeInfo.text}.`, 'step-mode'],
   ]
   const decide = { gates: all.gateHooks, deny: all.deny, ask: all.ask, allow: all.allow }
   const flow = (
@@ -1640,8 +1739,9 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
           ])}
       {hasSvg ? null : <Text dimColor>Top to bottom. The first match wins.</Text>}
       <Box marginTop={1}>{SectionTitle(els, 'effects-title', 'What that means here')}</Box>
-      {all.gateHooks ? <Text>{`↯ ${plural(all.gateHooks, 'script')} can stop a tool before any rule is read. The Loop tab says what each one does.`}</Text> : null}
-      {Effects(els, 'overview-effects', rulesOf(snap), help ? 12 : 4)}
+      {gates ? <Text>{`↯ ${plural(gates, 'script')} ${gates === 1 ? 'runs' : 'run'} before any rule is read. Each can stop a tool, change it, or approve what no rule covers (see Loop).`}</Text> : null}
+      {gatesOff ? <Text color="warning">{`↯ ${plural(gatesOff, 'script')} set before a tool never ${gatesOff === 1 ? 'runs' : 'run'}. The Loop tab says why.`}</Text> : null}
+      {Effects(els, 'overview-effects', rulesOf(snap), help ? 12 : 4, 0, { gates, mode: mode.mode })}
       {help ? <Text dimColor>Rules from every settings file are added together first, so a block in any file beats an allow in any other.</Text> : null}
     </Box>
   )
@@ -1726,7 +1826,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number, help: bool
           return (
             <Box key={item.id} flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text>{cut(`  ${item.rule}`, Math.max(20, width - 4))}</Text>
-              <Text dimColor>{(e => `${e.verb} ${e.target}`)(explainRule(item.rule))}</Text>
+              {(e => (e.dead ? <Text color="warning">{`no effect: ${e.dead}`}</Text> : <Text dimColor>{`${e.verb} ${e.target}`}</Text>))(explainRule(item.rule, item.source))}
               {tag && tag.risk !== 'routine' && tag.risk !== 'safe' ? <Text color={tag.risk === 'never' ? 'error' : 'warning'}>[{ALLOW_TAG[tag.risk]}]</Text> : null}
               {canEdit && list === 'allow' ? <Button key={`drop-${item.id}`} label="Stop allowing" dimColor onPress={() => dropAllowRule($, item.id)} /> : null}
             </Box>
@@ -1753,7 +1853,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number, help: bool
           <Box key={item.id} flexDirection="column">
             <Box flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text>{`  ${hookLine(item)}`}</Text>
-              <Text dimColor>{(pd => explainHook({ event: item.event, matcher: item.matcher, isNote: pd?.kind === 'remind', isPedal: pd !== null }))(pedalOfHook({ event: item.event, matcher: item.matcher, handler: item.handler }))}</Text>
+              {(never => <Text dimColor={!never} color={never ? 'warning' : undefined}>{(pd => explainHook({ event: item.event, matcher: item.matcher, isNote: pd?.kind === 'remind', isPedal: pd !== null, never }))(pedalOfHook({ event: item.event, matcher: item.matcher, handler: item.handler }))}</Text>)(neverOf(item, snap.findings))}
               {canEdit ? <Button key={`park-${item.id}`} label="Switch off" dimColor onPress={() => parkHook($, item.id, false)} /> : null}
             </Box>
             <Text dimColor>{cut(`    runs ${describeItem(item).split('→ ').slice(1).join('→ ')}`, Math.max(20, width))}</Text>
@@ -1844,14 +1944,18 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
   const rows = [...acts].reverse().slice(0, help ? 25 : 10)
   const tally = { allow: 0, ask: 0, deny: 0 }
   for (const r of acts) if (r.decision in tally) tally[r.decision] += 1
-  const pic = { ran: tally.allow, asked: tally.ask, blocked: tally.deny, recent: acts.map(r => r.decision) }
+  // The list keeps the last 150 calls. Once it is full, every count here says so.
+  const span = windowOf(acts)
+  const pic = { ran: tally.allow, asked: tally.ask, blocked: tally.deny, recent: acts.map(r => r.decision), window: span }
   const total = acts.length
-  const actTally = tallyActs(acts.map(r => r.tool))
+  // By kind of action: only the calls that ran. A blocked call did nothing.
+  const ran = acts.filter(didRun)
+  const actTally = tallyActs(ran.map(r => r.tool))
   const BAR = 24
   const seg = (k: 'allow' | 'ask' | 'deny') => (total ? Math.max(tally[k] ? 1 : 0, Math.round((BAR * tally[k]) / total)) : 0)
   return (
     <Box flexDirection="column">
-      <Box marginTop={1}>{SectionTitle(els, 'history-title', 'This session')}</Box>
+      <Box marginTop={1}>{SectionTitle(els, 'history-title', span ? `Last ${span} tool calls` : 'This session')}</Box>
       {drawsPictures && 'Svg' in els ? (
         Picture(els, 'history-picture', historySvg(pic), historyAlt(pic))
       ) : (
@@ -1868,11 +1972,11 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
           </Box>
         </Box>
       )}
-      {total ? (
+      {ran.length ? (
         <Box key="acts" flexDirection="column" marginTop={1}>
-          {SectionTitle(els, 'acts-title', 'By kind of action')}
+          {SectionTitle(els, 'acts-title', 'What ran, by kind of action')}
           {drawsPictures && 'Svg' in els ? (
-            Picture(els, 'acts-picture', actsSvg(actTally), actsAlt(actTally))
+            Picture(els, 'acts-picture', actsSvg(actTally), actsAlt(actTally, span))
           ) : (
             <Box flexDirection="row" columnGap={2} flexWrap="wrap">
               {ACT_CLASSES.filter(c => actTally[c] > 0).map(c => (
@@ -1892,7 +1996,7 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
               <Text color={LIST_COLOR[r.decision]} bold>{`${LIST_MARK[r.decision]} ${OUTCOME_WORD[r.decision]}`}</Text>
               <Text dimColor>{ACT_INFO[actClassOf(r.tool)].name}</Text>
               <Box flexShrink={1}>
-                <Text>{cut(`${r.tool} ${r.subject}`, Math.max(16, width - 14))}</Text>
+                <Text>{cut(`${r.tool} ${r.subject}`, Math.max(16, width - (LIST_MARK[r.decision].length + OUTCOME_WORD[r.decision].length + ACT_INFO[actClassOf(r.tool)].name.length + 3)))}</Text>
               </Box>
             </Box>
             <Text dimColor>{cut(`   ${decidedBy(r)}${answer}`, Math.max(20, width))}</Text>
@@ -1967,9 +2071,17 @@ function changeText(id: string, patch: { allow?: string[]; ask?: string[]; deny?
 
 function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boolean) {
   const { Box, Text, Button } = els
-  const state = (id: string) => (snap.profiles[id] ? 'on' : 'off') as 'on' | 'off'
+  // On, off, or on with some of its rules gone from the file: the third never reads as plain "on".
+  const state = (id: string): PresetState => {
+    const on = snap.profiles[id]
+    return !on ? 'off' : on.missing?.length ? 'partial' : 'on'
+  }
   const dial = { careful: state('careful'), away: state('away'), sprint: state('sprint') }
-  const pin = (id: 'careful' | 'away' | 'sprint', name: string) => <Text key={`pin-${id}`} bold={dial[id] === 'on'} dimColor={dial[id] === 'off'} color={dial[id] === 'on' ? (id === 'sprint' ? 'success' : 'warning') : undefined}>{`${dial[id] === 'on' ? '●' : '○'} ${name}`}</Text>
+  const pin = (id: 'careful' | 'away' | 'sprint', name: string) => {
+    const st = dial[id]
+    const color = st === 'partial' ? 'error' : st === 'on' ? (id === 'sprint' ? 'success' : 'warning') : undefined
+    return <Text key={`pin-${id}`} bold={st !== 'off'} dimColor={st === 'off'} color={color}>{`${st === 'on' ? '●' : st === 'partial' ? '◐' : '○'} ${name}${st === 'partial' ? ' (rules missing)' : ''}`}</Text>
+  }
   const scale = drawsPictures && 'Svg' in els ? (
     Picture(els, 'dial-picture', dialSvg(dial), dialAlt(dial))
   ) : (
@@ -2009,7 +2121,7 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
           <Box key={`p-${profile.id}`} flexDirection="column" marginTop={1} borderStyle="round" borderColor={on ? 'success' : 'subtle'} paddingX={1}>
             <Box flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text bold color="claude">{profile.name}</Text>
-              {on && on.missing?.length ? <Text color="error">● on, {on.missing.length} rule(s) missing</Text> : on ? <Text color="success">● on</Text> : <Text dimColor>off</Text>}
+              {on && on.missing?.length ? <Text color="error">{`◐ on, ${plural(on.missing.length, 'rule')} missing`}</Text> : on ? <Text color="success">● on</Text> : <Text dimColor>off</Text>}
             </Box>
             {guide ? <Text>{`Use it when ${guide.when}.`}</Text> : null}
             {help && guide ? <Text>{`Claude asks you ${guide.how}. ${guide.why}`}</Text> : null}
@@ -2024,7 +2136,7 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
               </Box>
             )}
             <Text dimColor>{profile.summary}</Text>
-            {preview.length ? Effects(els, `fx-${profile.id}`, [...(patch.deny ?? []).map(rule => ({ list: 'deny' as const, rule })), ...(patch.ask ?? []).map(rule => ({ list: 'ask' as const, rule })), ...(patch.allow ?? []).map(rule => ({ list: 'allow' as const, rule }))], help ? 12 : 4) : null}
+            {preview.length ? Effects(els, `fx-${profile.id}`, [...(patch.deny ?? []).map(rule => ({ list: 'deny' as const, rule, source: 'local' as const })), ...(patch.ask ?? []).map(rule => ({ list: 'ask' as const, rule, source: 'local' as const })), ...(patch.allow ?? []).map(rule => ({ list: 'allow' as const, rule, source: 'local' as const }))], help ? 12 : 4) : null}
             {help && preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
             <Box flexDirection="row" gap={1}>
               {on ? (
@@ -2167,7 +2279,7 @@ export const register: Register = on => {
   on('tool.check', async ($, e, next) => {
     const verdict = await next(e)
     if (e.tool_use_id && !e.op) {
-      await setLive($, live => ({ ...live, phase: 'before', tool: e.tool, subject: cut(subjectOf(e.tool, e.input), 60) }))
+      await setLive($, live => ({ phase: 'before', tool: e.tool, subject: cut(subjectOf(e.tool, e.input), 60), laps: live.laps }))
       const rec = await read($, recordingAtom).catch(() => null)
       if (rec?.on) await recordStep($, { id: e.tool_use_id, turn: 0, tool: e.tool, ...(e.tool === 'Bash' ? { command: rawSubjectOf(e.input) } : {}), decision: verdict.decision })
     }
@@ -2195,11 +2307,12 @@ export const register: Register = on => {
 
   // Learn whether an ask was approved: the call either runs or it doesn't.
   on('tool.call', async ($, e, next) => {
-    await setLive($, live => ({ ...live, phase: 'tool', tool: e.tool }))
+    await setLive($, live => ({ phase: 'tool', tool: e.tool, subject: live.subject, laps: live.laps }))
     const ran = await next(e)
-    await setLive($, live => ({ ...live, phase: 'after', laps: live.laps + 1 }))
+    // A call that was blocked or refused did not run: it is not a lap, and the line says so.
+    const refused = ran?.deny !== undefined || (ran?.isError === true && /reject|denied|declined|refused/i.test(String(ran.text ?? '')))
+    await setLive($, live => (refused ? { phase: 'before', tool: live.tool, subject: live.subject, laps: live.laps, refused: true } : { phase: 'after', tool: live.tool, subject: live.subject, laps: live.laps + 1 }))
     try {
-      const refused = ran.deny !== undefined || (ran.isError === true && /reject|denied|declined|refused/i.test(String(ran.text ?? '')))
       await recordOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
       await recordStepOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
     } catch {
@@ -2269,7 +2382,7 @@ export const register: Register = on => {
 
     if (!snap) return <Text dimColor>Reading your settings…</Text>
 
-    drawsPictures = e.surface !== 'terminal'
+    drawsPictures = PICTURE_SURFACES.has(e.surface)
     const body =
       tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width, help, acts)
       : tab === 'board' ? SettingsView(els, $, snap, width, help)

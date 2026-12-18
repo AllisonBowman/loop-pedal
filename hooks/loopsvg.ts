@@ -167,6 +167,15 @@ export function loopSvg(p: LoopPicture): string {
 
 /** What the picture says, for a reader that cannot see it. */
 export function loopAlt(p: LoopPicture, liveLine: string): string {
-  const c = (b: PictureBeat) => p.counts[b] ?? 0
-  return `The loop: 1 you send a message; then for each tool, 2 before the tool (${plural(c('before'), 'pedal')}), 3 the tool runs, 4 after the tool (${plural(c('after'), 'pedal')}); then 5 Claude finishes (${plural(c('finish'), 'pedal')}). Step classes: 1 Receive, 2 Gate, 3 Act, 4 Check, 5 Hand back. ${liveLine}`
+  // The same facts the drawing shows: every box, its pedal count, its class, and the marks on it.
+  // The live line carries the tool count the hub shows.
+  const whole = (n: number | undefined) => Math.max(0, Math.floor(Number.isFinite(n) ? (n as number) : 0))
+  const on = (b: PictureBeat) => `${plural(whole(p.counts[b]), 'pedal')}${p.looped[b] ? ', from a playing loop' : ''}`
+  const hasStart = whole(p.counts.start) > 0
+  const last = p.act && Object.hasOwn(ACT_INFO, p.act) ? `, last action: ${ACT_INFO[p.act].name}` : ''
+  return [
+    `The loop: ${hasStart ? `0 when a session starts (${on('start')}); then ` : ''}1 you send a message (${on('prompt')}); then for each tool, 2 before the tool (${on('before')}), 3 the tool runs${last}, 4 after the tool (${on('after')}); then 5 Claude finishes (${on('finish')}).`,
+    `Step classes: ${hasStart ? '0 Prepare, ' : ''}1 Receive, 2 Gate, 3 Act, 4 Check, 5 Hand back.`,
+    liveLine,
+  ].filter(Boolean).join(' ')
 }
