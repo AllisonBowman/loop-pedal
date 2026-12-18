@@ -18,7 +18,7 @@ Every tab leads with a drawing, and the sentences wait behind **? Explain**. In 
 | Overview | Four tiles (run without asking, ask first, blocked, scripts), the ladder one action goes down, and the stack of settings files with the winner on top. |
 | To check | Three counters: Risky, Worth a look, For your info. |
 | History | One bar for how calls were decided, and a strip of the last 40, oldest first and read like text: a disc was not asked, a diamond asked you, a square was blocked. |
-| Presets | A dial from "Claude asks more" to "asks less", with a pin for each preset: filled when it is on, hollow when it is off, and marked "partly on" when it is on but some of its rules are gone from the file. |
+| Presets | A dial from "Claude asks more" to "asks less", with a pin for each preset: filled when it is on, hollow when it is off, and marked "rules gone" when it is on but rules of its own are gone from the file. |
 
 A picture only ever holds fixed words and whole numbers, so nothing in a settings file can change one. Rules, commands and confirmations are still shown as exact text.
 
@@ -88,10 +88,12 @@ Each sentence says only what Claude Code does with the rule or script:
 | The pane says | Because |
 |---|---|
 | **Refused if Claude tries to** (not "Claude can never") | A rule decides the calls it matches. A command rule matches the command as written: blocking `rm -rf …` does not block `find … -delete`. |
-| **no effect** | Claude Code never applies the rule: a path written as `Write(…)` or `Grep(…)` in place of `Edit(…)` or `Read(…)`, an MCP rule with brackets, a rule on a tool's own field such as `command:`, or a rule that a stricter one always beats (a blocking rule beats ask-first and allow; an ask-first rule beats allow). It is still counted, so the totals match the tiles. |
-| **in this project**, **in your ~/.claude folder** | A path starting with one `/` starts at the settings file that holds the rule, not at the disk. Only `//` starts at the disk, and `~/` at your home folder. A path with `..` in it is shown as written. |
-| **the widest rule first** | A row shows four items and then "+N more": any tool at all, then a whole tool or MCP server, then the whole disk or home folder, then the rest by risk. "any command at all" is never among the hidden ones. |
-| **Never runs:** and the reason | The script is set, and Claude Code skips it: every script is switched off (`disableAllHooks`; set in your own files, it leaves your organisation's scripts running), the event name is misspelt, an `if` sits on an event that doesn't support it, or the matcher matches no tool. |
+| **no effect** | Claude Code never applies the rule: a path written as `Write(…)` or `Grep(…)` in place of `Edit(…)` or `Read(…)`, an MCP rule with brackets, a rule on a tool's own field such as `command:`, or a rule that a stricter one always beats (a blocking rule beats ask-first and allow; an ask-first rule beats allow). A rule is called beaten only when that is certain: the same rule, the whole tool, or a command family that holds it. It is still counted, so the totals match the tiles. |
+| **exception** | A blocking or ask-first path that starts with `!` refuses nothing. It takes the paths it matches back out of the relative path rules listed before it in the same file, so an allow rule for those paths still decides them. |
+| **in this project**, **in your ~/.claude folder** | A path starting with one `/` starts at the settings file that holds the rule, not at the disk. Only `//` starts at the disk, and `~/` at your home folder. A path with `..` in it is shown as written, with no folder named. |
+| **whatever matches**, **commands matching** | Claude Code's pages give the pattern no plain meaning, so the pane shows it as written and never says it beats another rule: `Bash(* *)` (it needs a space in the command, so it is not every command), `Bash(:*)`, `Bash()`, and `Write(*)` or `Grep(*)` anywhere but an allow rule on `Write` or `NotebookEdit`. Only `Bash` and `Bash(*)` read "any command at all". |
+| **the widest rule first** | A row shows four items and then "+N more": any tool at all, then a whole tool or MCP server, then the whole disk or home folder, then the whole project, then the rest by risk. "any command at all" is never among the hidden ones. |
+| **Never runs:** and the reason | The script is set, and Claude Code skips it: every script is switched off (`disableAllHooks`; set in your own files, it leaves your organisation's scripts running), the event name is misspelt, an `if` sits on an event that doesn't support it, or the matcher of a script set before or after a tool names MCP servers only (`mcp__memory`, or a list of such names), which is the name of no tool. |
 | **A failure isn't reported to Claude** | The script is a Loop Pedal pedal, which always ends in `\|\| exit 1`. |
 
 ### In the terminal: one line per step
@@ -116,7 +118,7 @@ A terminal panel can be ten rows tall, so there the Loop tab gives each step one
 | `■1` | One finding marked Risky is about a script on this step |
 | `▲1` | One finding marked Worth a look is. A step can carry both marks. |
 | `1 off` | One of the scripts set on this step never runs |
-| `Bash git status finished · 1 done` | The top line while Claude works: the call, and how many tools have run this turn. A call that was blocked or refused reads `was refused` and is not counted. A tool that started and then failed is counted: it ran. |
+| `Bash git status finished · 1 done` | The top line while Claude works: the call, and how many tools have run this turn. A call that was blocked or refused reads `was refused` and is not counted, and that includes a call another plugin refused after it was let through. A tool that started and then failed is counted: it ran. When a script rewrote the command, the line names the command that was checked, not the one Claude sent. |
 
 The step Claude is on opens by itself and shows the full breakdown above; once Claude finishes, every step closes again. **? Explain** opens every step at once. The Desktop app, VS Code and the phone apps always show every step open, under the ring.
 
@@ -149,8 +151,8 @@ Everything says what it does in plain words, with the real term once in brackets
 | **Overview** | Your setup in numbers, how Claude Code decides on one action (scripts first, then Blocked, Ask first, Allowed, then the mode), which settings file wins, and buttons for what you came to do. The mode shown is the one your files start in; the mode you are in right now shows under the prompt. |
 | **Settings** | Every settings file, highest first, sorted into Blocked (deny), Asks you first (ask), Runs without asking (allow), Scripts on events (hooks) and other settings. Switch a script off without losing it, and back on later. Stop allowing a rule in one press. |
 | **To check** | 22 checks across every file, marked Risky, Worth a look or For your information, with a reason and, where safe, a one-press fix (see [RULES.md](RULES.md)). A playing loop whose pedals were removed shows up here too. |
-| **History** | The last 150 tool calls of this session: Ran, Asked you or Blocked, with the exact rule or script that decided it. The counts on top are of how each call was decided (not asked, asked you, blocked): a call you approved also ran. The chart by kind of action counts only the calls that ran. Commands you keep approving show up as suggestions. Risky ones never do. |
-| **Presets** | **Careful**, **Away** and **Sprint**: which one fits, whether Claude asks more or less, and what each one's rules cause. **? Explain** adds the first six rules as written. |
+| **History** | The last 150 tool calls of this session: Not asked, Asked you or Blocked, with the exact rule or script that decided it, and your answer where you were asked. The counts on top are of how each call was decided (not asked, asked you, blocked): a call you approved also ran. A call that was let through and still came back refused says `then refused`. The chart by kind of action counts only the calls that ran. Commands you keep approving show up as suggestions. Risky ones never do. |
+| **Presets** | **Careful**, **Away** and **Sprint**: which one fits, whether Claude asks more or less, and what each one's rules cause. **? Explain** adds up to six of its rules as written, on one line that is cut short in a narrow pane. |
 
 It also works where no board is drawn (Remote Control, `claude -p`):
 
