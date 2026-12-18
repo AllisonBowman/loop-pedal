@@ -308,10 +308,10 @@ test('a profile whose rules were removed behind its back says so', async ($, on)
   })
   await ui.press({ key: 'refresh' })
   expect(await ui.find({ type: 'Text', text: /^◐ on, 1 rule missing$/ })).toBeDefined()
-  // The dial does not draw it as plainly on: its pin is hollow, with the fixed words "rules missing".
+  // The dial does not draw it as plainly on: its pin is hollow, with the fixed words "partly on".
   const dial = await ui.find({ type: 'Svg' })
   expect(String(dial?.props.alt)).toMatch(/Away \(on, but some of its rules are missing\)/)
-  expect(String(dial?.props.source)).toContain('>rules missing<')
+  expect(String(dial?.props.source)).toContain('>partly on<')
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-lint' })
   expect(await ui.find({ type: 'Text', text: /Away is on, but 1 of its rules are gone/ })).toBeDefined()
   await ui.unmount()
@@ -601,12 +601,14 @@ test('History explains itself before anything has happened', async ($, on) => {
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-activity' })
   expect(await ui.find({ type: 'Text', text: /^This session$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^You keep saying yes to these$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^✓ 0 ran$/ })).toBeDefined()
+  // The counts are of how each call was decided: a call you approved also ran, so the first is not "ran".
+  expect(await ui.find({ type: 'Text', text: /^✓ 0 not asked$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\? 0 asked you$/ })).toBeDefined()
   await ui.unmount()
 
   const desk = await $.ui.mount({ ...NARROW, surface: 'desktop' })
   const pic = await desk.find({ type: 'Svg' })
-  expect(String(pic?.props.alt)).toBe('This session: 0 tool calls ran, 0 asked you first, 0 blocked.')
+  expect(String(pic?.props.alt)).toBe('This session: 0 tool calls ran without asking, 0 asked you first, 0 blocked.')
   expect(String(pic?.props.source)).toContain('No tool calls yet this session')
   await desk.unmount()
 })
@@ -727,6 +729,9 @@ test('with every script switched off, no step says a script runs or can stop a t
   expect(await term.find({ type: 'Text', text: /^0 scripts can stop it · 0 blocked · 0 ask first · 2 allowed · 2 scripts never run$/ })).toBeDefined()
   await term.press({ key: 'help' })
   await term.press({ key: 'tab-breadboard' })
+  // The decision order counts the scripts that run, as its sentence says they can stop the action: none here.
+  expect(await term.find({ type: 'Text', text: /^Scripts that run before a tool \(hooks\) · 0$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^↯ 2 scripts$/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /^↯ 2 scripts set before a tool never run\. The Loop tab says why\.$/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /before any rule is read/ })).toBeUndefined()
   await term.press({ key: 'tab-board' })
@@ -801,6 +806,192 @@ test('a call that was blocked or refused is not counted as a tool that ran', asy
   await desk.unmount()
 })
 
+test('a tool that ran and failed still ran, whatever its error says', async ($, on) => {
+  machine(on)
+  // npm test asks, the person says yes and the tool starts. Then it fails, with an error that reads like a refusal.
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ result: 'Error: EACCES', text: 'npm ERR! permission denied: the registry refused the request', isError: true }) as never)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: `npm test -- --run ${i}` })
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Each one ran: three tools so far, and the Act step names the last.
+  const loop = await desk.find({ type: 'Svg' })
+  expect(String(loop?.props.source)).toContain('last: Run')
+  expect(String(loop?.props.alt)).toMatch(/3 the tool runs, last action: Run,/)
+  expect(String(loop?.props.alt)).toMatch(/Bash npm test -- --run 2 finished · 3 tools so far this turn$/)
+  await desk.press({ key: 'tab-breadboard' }); await desk.press({ key: 'tab-activity' })
+  expect((await desk.findAll({ type: 'Text', text: /^ {3}no rule allows it · you said yes$/ })).length).toBe(3)
+  expect(await desk.find({ type: 'Text', text: /you said no/ })).toBeUndefined()
+  const alts = (await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt))
+  expect(alts[0]).toBe('This session: 0 tool calls ran without asking, 3 asked you first, 0 blocked. The last 3 calls, oldest first: asked, asked, asked.')
+  expect(alts[1]).toBe('Actions that ran this session, by class: Run 3.')
+  // Three yeses and no refusal: it becomes a suggestion.
+  await desk.press({ key: 'refresh' })
+  expect(await desk.find({ type: 'Text', text: /npm test — you said yes 3×/ })).toBeDefined()
+  await desk.press({ key: 'tab-loop' })
+  await desk.unmount()
+})
+
+test('a call you said no to did not run: no lap, no last action, and History says you said no', async ($, on) => {
+  machine(on)
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  // The answer carries no word like "denied" or "refused". The call never started, and that is what counts.
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'deny' as const, message: 'ok' } }))
+  on('tool.call', () => ({ result: { stdout: 'never reached' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const loop = await desk.find({ type: 'Svg' })
+  expect(String(loop?.props.source)).not.toContain('last:')
+  expect(String(loop?.props.source)).toContain('repeats for')
+  expect(String(loop?.props.alt)).toMatch(/3 the tool runs, 4 after the tool/)
+  expect(String(loop?.props.alt)).toMatch(/Bash npm test was refused · 0 tools so far this turn$/)
+  await desk.press({ key: 'tab-breadboard' }); await desk.press({ key: 'tab-activity' })
+  // One picture only: nothing ran, so there is no chart of what ran.
+  const pics = await desk.findAll({ type: 'Svg' })
+  expect(pics.map(x => String(x.props.alt))).toEqual(['This session: 0 tool calls ran without asking, 1 asked you first, 0 blocked. The last 1 call, oldest first: asked.'])
+  expect(await desk.find({ type: 'Text', text: /^What ran, by kind of action$/ })).toBeUndefined()
+  expect(await desk.find({ type: 'Text', text: /^ {3}no rule allows it · you said no$/ })).toBeDefined()
+  await desk.press({ key: 'tab-loop' })
+  await desk.unmount()
+})
+
+test('a script that stops a call before any rule is read leaves no lap and no History row', async ($, on) => {
+  machine(on)
+  on('classic.PreToolUse', () => ({ deny: 'No force pushes on this repo. Open a pull request.' }) as never)
+  on('tool.check', () => ({ decision: 'allow', rule: 'Bash(*)' }))
+  on('tool.call', () => ({ result: { stdout: 'never reached' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'git push --force' })
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const loop = await desk.find({ type: 'Svg' })
+  expect(String(loop?.props.source)).not.toContain('last:')
+  expect(String(loop?.props.alt)).toMatch(/Bash git push --force was refused · 0 tools so far this turn$/)
+  await desk.press({ key: 'tab-breadboard' }); await desk.press({ key: 'tab-activity' })
+  expect(await desk.find({ type: 'Text', text: /^Nothing yet\.$/ })).toBeDefined()
+  await desk.press({ key: 'tab-loop' })
+  await desk.unmount()
+})
+
+test('two calls at once: each line names its own call, not the one checked last', async ($, on) => {
+  machine(on)
+  on('tool.check', () => ({ decision: 'allow', rule: 'Bash(*)' }))
+  let release = () => {}
+  const held = new Promise<void>(done => { release = done })
+  on('tool.call', async (_$, e) => {
+    if ((e as { command?: string }).command === 'sleep 5') await held
+    return { result: { stdout: 'ok' } }
+  })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const slow = $.tool.call({ tool: 'Bash', command: 'sleep 5' })
+  await $.tool.call({ tool: 'Bash', command: 'git status' })
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // The quick call was checked and finished while the slow one was still running.
+  expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/Bash git status finished · 1 tool so far this turn$/)
+  release()
+  await slow
+  expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/Bash sleep 5 finished · 2 tools so far this turn$/)
+  await desk.unmount()
+})
+
+test("a helper agent's turn ending leaves a call that is still waiting for your answer alone", async ($, on) => {
+  machine(on)
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('turn.complete', (_$, e) => ({ text: (e as { answer: string }).answer }))
+  const helperDone = () => $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 'helper-turn', agentId: 'helper', reason: 'answer' } as never)
+  on('classic.PermissionRequest', async () => {
+    // While the question is open, a helper agent finishes its own turn.
+    await helperDone()
+    return { decision: { behavior: 'allow' as const } }
+  })
+  on('tool.call', async () => {
+    // And another finishes while the tool runs.
+    await helperDone()
+    return { result: { stdout: 'ok' } }
+  })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-activity' })
+  expect(await term.find({ type: 'Text', text: /^ {3}no rule allows it · you said yes$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /you said no/ })).toBeUndefined()
+  expect(await term.find({ type: 'Text', text: /^Run 1$/ })).toBeDefined()
+  await term.press({ key: 'tab-loop' })
+  await term.unmount()
+})
+
+test('History lists the calls oldest first, in the order they were decided', async ($, on) => {
+  machine(on)
+  const verdicts = [{ decision: 'deny' as const, rule: 'Bash(rm *)' }, { decision: 'allow' as const, rule: 'Bash(git status)' }]
+  let n = 0
+  on('tool.check', () => verdicts[Math.min(n++, 1)]!)
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+  await $.tool.call({ tool: 'Bash', command: 'git status' })
+
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await desk.press({ key: 'tab-breadboard' }); await desk.press({ key: 'tab-activity' })
+  const alts = (await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt))
+  expect(alts[0]).toBe('This session: 1 tool call ran without asking, 0 asked you first, 1 blocked. The last 2 calls, oldest first: blocked, not asked.')
+  expect(alts[1]).toBe('Actions that ran this session, by class: Run 1.')
+  // The list under the picture is newest first, and says so by its marks.
+  expect((await desk.findAll({ type: 'Text', text: /^(✓ Ran|✕ Blocked)$/ })).map(t => t.text)).toEqual(['✓ Ran', '✕ Blocked'])
+  await desk.press({ key: 'tab-loop' })
+  await desk.unmount()
+})
+
+test("disableAllHooks in your own file leaves your organisation's scripts running; in theirs it stops every script", async ($, on) => {
+  const orgHook = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo audit' }] }] }
+  const policy: Record<string, unknown> = { hooks: orgHook }
+  const m = machine(on, {}, { policy })
+  m.edit(LOCAL, () => ({ disableAllHooks: true }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  await term.press({ key: 'help' })
+  // Your two scripts are off. The organisation's still runs, and still says what it can do.
+  expect((await term.findAll({ type: 'Text', text: /^Never runs: all scripts are switched off \(disableAllHooks\)$/ })).length).toBe(2)
+  expect((await term.findAll({ type: 'Text', text: /^Runs before a command \(Bash\)\. It can stop it, change it, or approve what no rule covers$/ })).length).toBe(1)
+  expect(await term.find({ type: 'Text', text: /^1 script can stop it · .* · 2 scripts never run$/ })).toBeDefined()
+  await term.press({ key: 'help' })
+  await term.press({ key: 'tab-breadboard' })
+  expect(await term.find({ type: 'Text', text: /^Scripts that run before a tool \(hooks\) · 1$/ })).toBeDefined()
+  await term.press({ key: 'tab-lint' })
+  expect(await term.find({ type: 'Text', text: /so none of the 3 hooks on this board run \(managed hooks excepted\)\./ })).toBeDefined()
+
+  // Set in the organisation's own file, it stops theirs too, and the finding no longer says theirs are excepted.
+  policy.disableAllHooks = true
+  m.edit(LOCAL, () => ({}))
+  await term.press({ key: 'refresh' })
+  expect(await term.find({ type: 'Text', text: /so none of the 3 hooks on this board run\.$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /managed hooks excepted/ })).toBeUndefined()
+  await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-loop' })
+  await term.press({ key: 'help' })
+  expect((await term.findAll({ type: 'Text', text: /^Never runs: all scripts are switched off \(disableAllHooks\)$/ })).length).toBe(3)
+  expect(await term.find({ type: 'Text', text: /It can stop it/ })).toBeUndefined()
+  await term.press({ key: 'help' })
+  await term.unmount()
+})
+
+test("a preset's ask-first rules say they are refused, not asked, when your files start in Don't ask mode", async ($, on) => {
+  const m = machine(on)
+  m.edit(USER, j => ({ ...j, permissions: { ...(j.permissions as Record<string, unknown>), defaultMode: 'dontAsk' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' })
+  // Careful and Away both add ask-first rules. Each card says what that means in this mode.
+  expect((await ui.findAll({ type: 'Text', text: /^ {2}Your files start in Don't ask mode, where these are refused, not asked\.$/ })).length).toBe(2)
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-loop' })
+  await ui.unmount()
+})
+
 test('once the history is full, every count says it covers the last 150 calls', async ($, on) => {
   machine(on)
   on('tool.check', () => ({ decision: 'allow', rule: 'Bash(git status)' }))
@@ -815,12 +1006,12 @@ test('once the history is full, every count says it covers the last 150 calls', 
   await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-activity' })
   expect(await term.find({ type: 'Text', text: /^Last 150 tool calls$/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /^This session$/ })).toBeUndefined()
-  expect(await term.find({ type: 'Text', text: /^✓ 150 ran$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^✓ 150 not asked$/ })).toBeDefined()
   await term.unmount()
 
   const desk = await $.ui.mount({ ...NARROW, surface: 'desktop' })
   const alts = (await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt))
-  expect(alts[0]).toMatch(/^The last 150 tool calls: 150 tool calls ran, 0 asked you first, 0 blocked\. The last 40 calls, oldest first: ran, /)
+  expect(alts[0]).toMatch(/^The last 150 tool calls: 150 tool calls ran without asking, 0 asked you first, 0 blocked\. The last 40 calls, oldest first: not asked, /)
   expect(alts[1]).toBe('Actions that ran in the last 150 tool calls, by class: Run 150.')
   await desk.press({ key: 'tab-loop' })
   await desk.unmount()
@@ -994,6 +1185,10 @@ test('record a loop, keep a pedal, save it, play it (asking first, naming the co
   expect(await ui.find({ type: 'Text', text: /^↯ run npm run lint$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^ {2}loop "Ship it"$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^▶ playing here$/ })).toBeDefined()
+  // The drawing marks the step that holds the loop's pedal, and its words say so.
+  const playingPic = await ui.find({ type: 'Svg' })
+  expect(String(playingPic?.props.source)).toContain('<circle class="dot"')
+  expect(String(playingPic?.props.alt)).toContain('4 after the tool (1 pedal, from a playing loop)')
 
   // Stop takes out only what it wrote, in one press.
   const stop = await ui.find({ type: 'Button', text: 'Stop' })

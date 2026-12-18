@@ -63,8 +63,11 @@ const STYLE = `
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
+/** A count as the drawing and its words both read it: a whole number, never below zero. */
+const whole = (n: number | undefined): number => Math.max(0, Math.floor(Number.isFinite(n) ? (n as number) : 0))
+
 function countLine(p: LoopPicture, beat: PictureBeat): string {
-  const n = p.counts[beat] ?? 0
+  const n = whole(p.counts[beat])
   return n ? plural(n, 'pedal') : 'no pedals'
 }
 
@@ -116,10 +119,10 @@ function ringHead(cy: number, deg: number): string {
 
 /** The SVG document for the loop, sized 340 wide; it scales to the space it is given. */
 export function loopSvg(p: LoopPicture): string {
-  const laps = Math.max(0, Math.floor(Number.isFinite(p.laps) ? p.laps : 0))
+  const laps = whole(p.laps)
   const parts: string[] = []
   let y = 14
-  const showStart = (p.counts.start ?? 0) > 0
+  const showStart = whole(p.counts.start) > 0
   if (showStart) {
     parts.push(box(p, 'start', CX, y + NODE_H / 2, PILL_W, '0 When a session starts', countLine(p, 'start')))
     parts.push(down(CX, y + NODE_H, y + NODE_H + 18))
@@ -169,7 +172,6 @@ export function loopSvg(p: LoopPicture): string {
 export function loopAlt(p: LoopPicture, liveLine: string): string {
   // The same facts the drawing shows: every box, its pedal count, its class, and the marks on it.
   // The live line carries the tool count the hub shows.
-  const whole = (n: number | undefined) => Math.max(0, Math.floor(Number.isFinite(n) ? (n as number) : 0))
   const on = (b: PictureBeat) => `${plural(whole(p.counts[b]), 'pedal')}${p.looped[b] ? ', from a playing loop' : ''}`
   const hasStart = whole(p.counts.start) > 0
   const last = p.act && Object.hasOwn(ACT_INFO, p.act) ? `, last action: ${ACT_INFO[p.act].name}` : ''

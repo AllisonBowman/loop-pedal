@@ -1079,6 +1079,8 @@ const LIST_WORD: Record<ListName, string> = { allow: 'Runs without asking', ask:
 const LIST_COLOR: Record<ListName, string> = { allow: 'success', ask: 'warning', deny: 'error' }
 const LIST_MARK: Record<ListName, string> = { allow: '✓', ask: '?', deny: '✕' }
 const OUTCOME_WORD: Record<ListName, string> = { allow: 'Ran', ask: 'Asked you', deny: 'Blocked' }
+/** How the calls were decided, for a count. A call you were asked about and approved also ran, so the first is not "ran". */
+const TALLY_WORD: Record<ListName, string> = { allow: 'not asked', ask: 'asked you', deny: 'blocked' }
 
 /** What an allow rule lets through, said as a warning. */
 const ALLOW_TAG: Record<string, string> = {
@@ -1213,6 +1215,11 @@ const BEAT_OF_EVENT: Record<string, LoopBeat> = {
   Stop: 'finish',
 }
 
+/** Calls the engine has let start (tool.run). Read once when the call resolves, to tell "refused" from "ran and failed". */
+const started = new Set<string>()
+/** Calls that have begun and not yet resolved: one of these may still be waiting for your answer. */
+const inFlight = new Set<string>()
+
 const PHASE_BEAT: Record<Live['phase'], LoopBeat | null> = { idle: null, prompt: 'prompt', before: 'before', tool: 'tool', after: 'after', finish: 'finish' }
 
 /** Whether a recorded call went on to run: let through, or asked and answered yes. */
@@ -1319,8 +1326,9 @@ const TOOL_EVENTS: ReadonlySet<string> = new Set(['PreToolUse', 'PermissionReque
  */
 function neverOf(hk: HookItem, findings: Snapshot['findings']): string | undefined {
   const has = (id: string) => findings.some(f => f.id === id)
-  // disableAllHooks in your own files leaves the organisation's hooks running.
-  if (hk.source !== 'policy' && has('disable-all-hooks')) return 'all scripts are switched off (disableAllHooks)'
+  // disableAllHooks in your own files leaves the organisation's hooks running; set in the organisation's file it stops them too.
+  const off = findings.find(f => f.id === 'disable-all-hooks')
+  if (off && (hk.source !== 'policy' || off.itemIds.some(id => id.startsWith('policy|')))) return 'all scripts are switched off (disableAllHooks)'
   if (has(`event:${hk.id}`)) return `Claude Code has no event called ${hk.event}`
   if (has(`if:${hk.id}`)) return `an "if" condition isn't supported on ${hk.event}`
   if (TOOL_EVENTS.has(hk.event) && has(`mcpmatch:${hk.id}`)) return `its matcher ${hk.matcher} matches no tool`
@@ -1452,7 +1460,7 @@ function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, d
   const used = ACT_CLASSES.filter(c => tally[c] > 0).map(c => `${ACT_INFO[c].name} ${tally[c]}`)
   const span = windowOf(acts)
   const here = (beat: StepBeat): string[] =>
-    beat === 'tool' ? (used.length ? [...(span ? [`last ${span} calls`] : []), ...used] : ['no tools have run yet this session']) : [...hereParts(beat, setupOf(beat)), ...offPart(beat)]
+    beat === 'tool' ? (used.length ? [...(span ? [`last ${span} calls`] : []), ...used] : [span ? `none of the last ${span} calls ran` : 'no tools have run yet this session']) : [...hereParts(beat, setupOf(beat)), ...offPart(beat)]
   const lastRan = ran[ran.length - 1]
   const lastAct = lastRan ? actClassOf(lastRan.tool) : null
   const gateRules = rulesOf(snap)
@@ -1715,13 +1723,13 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
 
   // 3. How one action gets decided: the real order Claude Code checks in.
   const steps: [string, string, string, string, string][] = [
-    ['↯', 'claude', `Scripts that run before a tool (hooks) · ${all.gateHooks}`, 'Any one of them can stop the action or change it. One that approves it skips the question only when no blocking or ask-first rule matches.', 'step-hooks'],
+    ['↯', 'claude', `Scripts that run before a tool (hooks) · ${gates}`, 'Any one of them can stop the action or change it. One that approves it skips the question only when no blocking or ask-first rule matches.', 'step-hooks'],
     ['✕', 'error', `Blocked list (deny) · ${all.deny}`, 'A match stops it. Nothing below can undo that.', 'step-deny'],
     ['?', 'warning', `Ask-first list (ask) · ${all.ask}`, 'A match asks you, even if an allow rule also matches.', 'step-ask'],
     ['✓', 'success', `Allowed list (allow) · ${all.allow}`, 'A match runs it without asking.', 'step-allow'],
     ['○', 'subtle', 'Nothing matched', `The mode you're in decides. Your files start in ${modeInfo.name}: ${modeInfo.text}.`, 'step-mode'],
   ]
-  const decide = { gates: all.gateHooks, deny: all.deny, ask: all.ask, allow: all.allow }
+  const decide = { gates, deny: all.deny, ask: all.ask, allow: all.allow }
   const flow = (
     <Box key="flow" flexDirection="column" marginTop={1}>
       {SectionTitle(els, 'flow-title', 'How one action is decided (the Gate step)')}
@@ -1826,7 +1834,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number, help: bool
           return (
             <Box key={item.id} flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text>{cut(`  ${item.rule}`, Math.max(20, width - 4))}</Text>
-              {(e => (e.dead ? <Text color="warning">{`no effect: ${e.dead}`}</Text> : <Text dimColor>{`${e.verb} ${e.target}`}</Text>))(explainRule(item.rule, item.source))}
+              {(e => (e.dead ? <Text color="warning">{`no effect: ${e.dead}`}</Text> : <Text dimColor>{`${e.verb} ${e.target}`}</Text>))(explainRule(item.rule, item.source, item.list))}
               {tag && tag.risk !== 'routine' && tag.risk !== 'safe' ? <Text color={tag.risk === 'never' ? 'error' : 'warning'}>[{ALLOW_TAG[tag.risk]}]</Text> : null}
               {canEdit && list === 'allow' ? <Button key={`drop-${item.id}`} label="Stop allowing" dimColor onPress={() => dropAllowRule($, item.id)} /> : null}
             </Box>
@@ -1946,7 +1954,7 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
   for (const r of acts) if (r.decision in tally) tally[r.decision] += 1
   // The list keeps the last 150 calls. Once it is full, every count here says so.
   const span = windowOf(acts)
-  const pic = { ran: tally.allow, asked: tally.ask, blocked: tally.deny, recent: acts.map(r => r.decision), window: span }
+  const pic = { unasked: tally.allow, asked: tally.ask, blocked: tally.deny, recent: acts.map(r => r.decision), window: span }
   const total = acts.length
   // By kind of action: only the calls that ran. A blocked call did nothing.
   const ran = acts.filter(didRun)
@@ -1967,7 +1975,7 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
           ) : null}
           <Box flexDirection="row" columnGap={2} flexWrap="wrap">
             {(['allow', 'ask', 'deny'] as const).map(k => (
-              <Text key={`tally-${k}`} color={LIST_COLOR[k]} bold>{`${LIST_MARK[k]} ${tally[k]} ${OUTCOME_WORD[k].toLowerCase()}`}</Text>
+              <Text key={`tally-${k}`} color={LIST_COLOR[k]} bold>{`${LIST_MARK[k]} ${tally[k]} ${TALLY_WORD[k]}`}</Text>
             ))}
           </Box>
         </Box>
@@ -2136,7 +2144,7 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
               </Box>
             )}
             <Text dimColor>{profile.summary}</Text>
-            {preview.length ? Effects(els, `fx-${profile.id}`, [...(patch.deny ?? []).map(rule => ({ list: 'deny' as const, rule, source: 'local' as const })), ...(patch.ask ?? []).map(rule => ({ list: 'ask' as const, rule, source: 'local' as const })), ...(patch.allow ?? []).map(rule => ({ list: 'allow' as const, rule, source: 'local' as const }))], help ? 12 : 4) : null}
+            {preview.length ? Effects(els, `fx-${profile.id}`, [...(patch.deny ?? []).map(rule => ({ list: 'deny' as const, rule, source: 'local' as const })), ...(patch.ask ?? []).map(rule => ({ list: 'ask' as const, rule, source: 'local' as const })), ...(patch.allow ?? []).map(rule => ({ list: 'allow' as const, rule, source: 'local' as const }))], help ? 12 : 4, 0, { mode: startingMode(snap.layers as Layer[]).mode }) : null}
             {help && preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
             <Box flexDirection="row" gap={1}>
               {on ? (
@@ -2305,13 +2313,36 @@ export const register: Register = on => {
     return verdict
   }).catch(($, e, next) => next(e)) // an observer never decides: on any failure, core's verdict stands
 
+  // The engine raises tool.run once a call has been allowed and is about to
+  // run, and never for a refusal. So a call that got here ran, whatever its
+  // result says, and a call that failed without getting here was refused.
+  on('tool.run', async ($, e, next) => {
+    if (e.tool_use_id) started.add(e.tool_use_id)
+    await setLive($, live => ({ phase: 'tool', tool: e.tool, subject: cut(subjectOf(e.tool, e), 60), laps: live.laps }))
+    return next(e)
+  })
+
   // Learn whether an ask was approved: the call either runs or it doesn't.
   on('tool.call', async ($, e, next) => {
-    await setLive($, live => ({ phase: 'tool', tool: e.tool, subject: live.subject, laps: live.laps }))
-    const ran = await next(e)
+    // Every line names this call, not whichever call was checked last: calls can overlap.
+    const subject = cut(subjectOf(e.tool, e), 60)
+    await setLive($, live => ({ phase: 'before', tool: e.tool, subject, laps: live.laps }))
+    if (e.tool_use_id) inFlight.add(e.tool_use_id)
+    let ran
+    let didStart = false
+    try {
+      ran = await next(e)
+    } finally {
+      // Read once and forgotten, whether the call resolved or threw.
+      if (e.tool_use_id) {
+        inFlight.delete(e.tool_use_id)
+        didStart = started.delete(e.tool_use_id)
+      }
+    }
     // A call that was blocked or refused did not run: it is not a lap, and the line says so.
-    const refused = ran?.deny !== undefined || (ran?.isError === true && /reject|denied|declined|refused/i.test(String(ran.text ?? '')))
-    await setLive($, live => (refused ? { phase: 'before', tool: live.tool, subject: live.subject, laps: live.laps, refused: true } : { phase: 'after', tool: live.tool, subject: live.subject, laps: live.laps + 1 }))
+    // A tool that ran and failed did run, even when its error says "denied" or "refused".
+    const refused = ran?.deny !== undefined || (ran?.isError === true && !didStart)
+    await setLive($, live => (refused ? { phase: 'before', tool: e.tool, subject, laps: live.laps, refused: true } : { phase: 'after', tool: e.tool, subject, laps: live.laps + 1 }))
     try {
       await recordOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
       await recordStepOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
@@ -2327,7 +2358,8 @@ export const register: Register = on => {
     try {
       const list = await read($, activityAtom)
       for (const r of list) {
-        if (r.decision === 'ask' && !r.outcome && r.id && r.tool === 'Bash') await recordOutcome($, r.id, 'refused')
+        // Any loop's turn end comes through here (a helper agent's too), so a call still waiting for its answer is left alone.
+        if (r.decision === 'ask' && !r.outcome && r.id && r.tool === 'Bash' && !inFlight.has(r.id)) await recordOutcome($, r.id, 'refused')
       }
     } catch {
       // best effort

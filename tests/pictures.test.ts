@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { loopAlt } from '../hooks/loopsvg'
+import { loopAlt, loopSvg } from '../hooks/loopsvg'
 import type { LoopPicture } from '../hooks/loopsvg'
 import { dialAlt, dialSvg, historyAlt, historySvg } from '../hooks/pictures'
 
@@ -8,51 +8,125 @@ type Decision = 'allow' | 'ask' | 'deny'
 const calls = (n: number, d: Decision = 'allow'): Decision[] => Array.from({ length: n }, () => d)
 /** The width of the share bar's segment in one tone. */
 const barWidth = (svg: string, tone: string): number => Number(new RegExp(`<rect class="${tone}" x="[\\d.]+" y="14" width="([\\d.]+)"`).exec(svg)?.[1] ?? 0)
+/** The pips of the strip (not the three in the legend above it), in reading order: left to right, then down. */
+const pips = (svg: string): { x: number; y: number; d: Decision }[] => {
+  const out: { x: number; y: number; d: Decision }[] = []
+  for (const m of svg.matchAll(/<circle class="ok" cx="([\d.]+)" cy="([\d.]+)" r="5"\/>/g)) out.push({ x: Number(m[1]), y: Number(m[2]), d: 'allow' })
+  for (const m of svg.matchAll(/<path class="ask" d="M([\d.]+) ([\d.]+)L/g)) out.push({ x: Number(m[1]), y: Number(m[2]) + 6, d: 'ask' })
+  for (const m of svg.matchAll(/<rect class="no" x="([\d.]+)" y="([\d.]+)" width="10" height="10" rx="1.5"\/>/g)) out.push({ x: Number(m[1]) + 5, y: Number(m[2]) + 5, d: 'deny' })
+  return out.filter(p => p.y >= 72).sort((a, b) => a.y - b.y || a.x - b.x)
+}
+const WORD: Record<Decision, string> = { allow: 'not asked', ask: 'asked', deny: 'blocked' }
 
 describe('the history picture', () => {
   test('the strip is read like text, and its caption never sits under the wrong call', () => {
     // 21 calls wrap onto a second row. A word under one end of the last row would name the wrong call.
     for (const n of [3, 20, 21, 40]) {
-      const svg = historySvg({ ran: n, asked: 0, blocked: 0, recent: calls(n) })
+      const svg = historySvg({ unasked: n, asked: 0, blocked: 0, recent: calls(n) })
       expect(svg).toContain('>oldest first, left to right<')
       expect(svg).toContain(`>last ${n} call${n === 1 ? '' : 's'}<`)
       expect(svg).not.toContain('>oldest<')
       expect(svg).not.toContain('>newest<')
+      expect(pips(svg).length).toBe(n)
     }
     // Only the last 40 are drawn, and the caption says 40.
-    expect(historySvg({ ran: 45, asked: 0, blocked: 0, recent: calls(45) })).toContain('>last 40 calls<')
+    expect(historySvg({ unasked: 45, asked: 0, blocked: 0, recent: calls(45) })).toContain('>last 40 calls<')
   })
 
-  test('one blocked call among many is still wide enough to see', () => {
-    const svg = historySvg({ ran: 149, asked: 0, blocked: 1, recent: [...calls(149), 'deny'] })
+  test('the strip draws the last 40 calls, oldest at the top left, and the words list the same calls in the same order', () => {
+    // 45 calls. The first five drop off. The 40 that are drawn read differently backwards: ask, block, block ... block, ask.
+    const seq: Decision[] = ['deny', 'ask', 'allow', 'allow', 'deny', 'ask', 'deny', 'deny', ...calls(35), 'deny', 'ask']
+    const pic = { unasked: 37, asked: 3, blocked: 5, recent: seq }
+    const svg = historySvg(pic)
+    const drawn = pips(svg)
+    expect(drawn.map(p => p.d)).toEqual(seq.slice(-40))
+    expect(drawn[0]).toEqual({ x: 20, y: 72, d: 'ask' })
+    expect(drawn[1]).toEqual({ x: 36, y: 72, d: 'deny' })
+    expect(drawn[2]).toEqual({ x: 52, y: 72, d: 'deny' })
+    expect(drawn[3]).toEqual({ x: 68, y: 72, d: 'allow' })
+    expect(drawn[20]).toEqual({ x: 20, y: 90, d: 'allow' })
+    expect(drawn[38]).toEqual({ x: 308, y: 90, d: 'deny' })
+    expect(drawn[39]).toEqual({ x: 324, y: 90, d: 'ask' })
+    // The caption sits under the last row, clear of the pips.
+    const captionY = Number(/<text class="xs" x="12" y="([\d.]+)">oldest first, left to right</.exec(svg)?.[1])
+    expect(captionY).toBeGreaterThan(90 + 6)
+    expect(/<text class="xs" x="328" y="([\d.]+)" text-anchor="end">last 40 calls</.exec(svg)?.[1]).toBe(String(captionY))
+    // The words name the same calls in the same order.
+    expect(historyAlt(pic)).toBe(`This session: 37 tool calls ran without asking, 3 asked you first, 5 blocked. The last 40 calls, oldest first: ${drawn.map(p => WORD[p.d]).join(', ')}.`)
+  })
+
+  test('a decision that is none of the three is left out of the drawing and of the words alike', () => {
+    const pic = { unasked: 1, asked: 0, blocked: 1, recent: ['allow', 'bogus', 'deny', 'toString'] as unknown as Decision[] }
+    const svg = historySvg(pic)
+    expect(pips(svg).map(p => p.d)).toEqual(['allow', 'deny'])
+    expect(svg).toContain('>last 2 calls<')
+    expect(svg).not.toContain('native code')
+    expect(historyAlt(pic)).toBe('This session: 1 tool call ran without asking, 0 asked you first, 1 blocked. The last 2 calls, oldest first: not asked, blocked.')
+  })
+
+  test('one call of a kind among many is still wide enough to see, whichever kind it is', () => {
+    const svg = historySvg({ unasked: 149, asked: 0, blocked: 1, recent: [...calls(149), 'deny'] })
     const ran = barWidth(svg, 'ok')
     const blocked = barWidth(svg, 'no')
     expect(blocked).toBeGreaterThanOrEqual(6)
     // The widest share gives up the room, so the bar is as long as it was.
-    const even = historySvg({ ran: 1, asked: 0, blocked: 1, recent: ['allow', 'deny'] })
+    const even = historySvg({ unasked: 1, asked: 0, blocked: 1, recent: ['allow', 'deny'] })
     expect(Math.round(ran + blocked)).toBe(Math.round(barWidth(even, 'ok') + barWidth(even, 'no')))
     // A share that did not happen is not drawn at all.
     expect(barWidth(svg, 'ask')).toBe(0)
+    // The other way round: the widest share is not the first one.
+    const mirror = historySvg({ unasked: 1, asked: 0, blocked: 149, recent: ['allow', ...calls(149, 'deny')] })
+    expect(barWidth(mirror, 'ok')).toBeGreaterThanOrEqual(6)
+    expect(Math.round(barWidth(mirror, 'ok') + barWidth(mirror, 'no'))).toBe(316)
+    // Two small shares beside one large one.
+    const three = historySvg({ unasked: 1, asked: 1, blocked: 148, recent: ['allow', 'ask', ...calls(148, 'deny')] })
+    expect(barWidth(three, 'ok')).toBeGreaterThanOrEqual(6)
+    expect(barWidth(three, 'ask')).toBeGreaterThanOrEqual(6)
+    expect(Math.round(barWidth(three, 'ok') + barWidth(three, 'ask') + barWidth(three, 'no'))).toBe(316)
   })
 
-  test('the words carry the order the strip draws, and say when they cover only the last calls', () => {
-    expect(historyAlt({ ran: 1, asked: 1, blocked: 1, recent: ['allow', 'deny', 'ask'] })).toBe('This session: 1 tool call ran, 1 asked you first, 1 blocked. The last 3 calls, oldest first: ran, blocked, asked.')
-    expect(historyAlt({ ran: 0, asked: 0, blocked: 0, recent: [] })).toBe('This session: 0 tool calls ran, 0 asked you first, 0 blocked.')
-    expect(historyAlt({ ran: 150, asked: 0, blocked: 0, recent: calls(150), window: 150 })).toMatch(/^The last 150 tool calls: 150 tool calls ran, 0 asked you first, 0 blocked\. The last 40 calls, oldest first: ran, ran, /)
+  test('the counts are of how each call was decided, and say when they cover only the last calls', () => {
+    // A call you were asked about and approved also ran, so the first count is "ran without asking", not "ran".
+    expect(historyAlt({ unasked: 1, asked: 1, blocked: 1, recent: ['allow', 'deny', 'ask'] })).toBe('This session: 1 tool call ran without asking, 1 asked you first, 1 blocked. The last 3 calls, oldest first: not asked, blocked, asked.')
+    expect(historyAlt({ unasked: 0, asked: 0, blocked: 0, recent: [] })).toBe('This session: 0 tool calls ran without asking, 0 asked you first, 0 blocked.')
+    expect(historyAlt({ unasked: 150, asked: 0, blocked: 0, recent: calls(150), window: 150 })).toMatch(/^The last 150 tool calls: 150 tool calls ran without asking, 0 asked you first, 0 blocked\. The last 40 calls, oldest first: not asked, not asked, /)
+    const svg = historySvg({ unasked: 150, asked: 0, blocked: 0, recent: calls(150) })
+    expect(svg).toContain('>not asked<')
+    expect(svg).not.toContain('>ran<')
+    // Of 150 calls with one old block, the alt lists the newest 40: the block is not among them.
+    expect(historyAlt({ unasked: 149, asked: 0, blocked: 1, recent: ['deny', ...calls(149)] })).not.toContain(', blocked')
   })
 })
 
 describe('the presets dial', () => {
-  test('a preset that lost rules is drawn as neither on nor off', () => {
+  const PIN_X = { careful: 62, away: 128, sprint: 268 } as const
+  const label = (x: number, word: string) => `x="${x}" y="43" text-anchor="middle">${word}</text>`
+
+  test('a preset that lost rules is drawn as neither on nor off, whichever preset it is', () => {
+    for (const id of ['careful', 'away', 'sprint'] as const) {
+      const svg = dialSvg({ careful: 'on', away: 'on', sprint: 'on', [id]: 'partial' })
+      const x = PIN_X[id]
+      expect(svg).toContain(`<text class="xs no-t" ${label(x, 'partly on')}`)
+      // Its pin is hollow, in the warning colour, with a bar and a dot inside: only a preset that is whole gets the filled pin with a tick.
+      expect(svg).not.toContain(`<path class="ink" transform="translate(${x} 74)"`)
+      expect(svg).toContain(`<circle class="hollow no-l" cx="${x}" cy="74" r="8"/><rect class="no" x="${x - 1}" y="69" width="2" height="6" rx="1"/><circle class="no" cx="${x}" cy="78" r="1.2"/>`)
+      expect((svg.match(/<path class="ink"/g) ?? []).length).toBe(2)
+    }
     const svg = dialSvg({ careful: 'on', away: 'partial', sprint: 'off' })
-    expect(svg).toContain('>rules missing<')
-    expect(svg).toContain('>on<')
-    expect(svg).toContain('>off<')
-    // Its pin is hollow, like off, in the warning colour: only a preset that is whole gets the filled pin with a tick.
-    expect((svg.match(/<path class="ink"/g) ?? []).length).toBe(1)
-    expect(svg).toContain('class="hollow no-l"')
-    expect(dialSvg({ careful: 'on', away: 'on', sprint: 'off' })).not.toContain('rules missing')
+    expect(svg).toContain(`<text class="xs" ${label(62, 'on')}`)
+    expect(svg).toContain(`<text class="xs" ${label(268, 'off')}`)
+    expect(dialSvg({ careful: 'on', away: 'on', sprint: 'off' })).not.toContain('partly on')
     expect(dialAlt({ careful: 'on', away: 'partial', sprint: 'off' })).toBe('Presets on a scale from Claude asks more to asks less: Careful (on) and Away (on, but some of its rules are missing) make Claude ask more; Sprint (off) makes it ask less.')
+  })
+
+  test('Careful and Away can both have lost rules, and each says so under its own pin', () => {
+    // Every Careful rule is also an Away rule, so removing one leaves both in this state.
+    const svg = dialSvg({ careful: 'partial', away: 'partial', sprint: 'off' })
+    expect(svg).toContain(`<text class="xs no-t" ${label(62, 'partly on')}`)
+    expect(svg).toContain(`<text class="xs no-t" ${label(128, 'partly on')}`)
+    expect((svg.match(/<path class="ink"/g) ?? []).length).toBe(0)
+    // The two words sit 66px apart. At 10px type nine letters stay under that.
+    expect('partly on'.length).toBeLessThanOrEqual(9)
   })
 })
 
@@ -69,5 +143,35 @@ describe('the loop, in words', () => {
     expect(full).toContain('3 the tool runs, last action: Run,')
     expect(full).toContain('5 Claude finishes (1 pedal, from a playing loop)')
     expect(full).toContain('Step classes: 0 Prepare, 1 Receive,')
+  })
+
+  test('a pedal from a playing loop is said on whichever step holds it', () => {
+    const alt = loopAlt({ ...base, counts: { start: 1, prompt: 1, before: 1, after: 1, finish: 1 }, looped: { start: true, prompt: true, before: true, after: true } }, '')
+    expect(alt).toContain('0 when a session starts (1 pedal, from a playing loop)')
+    expect(alt).toContain('1 you send a message (1 pedal, from a playing loop)')
+    expect(alt).toContain('2 before the tool (1 pedal, from a playing loop)')
+    expect(alt).toContain('4 after the tool (1 pedal, from a playing loop)')
+    expect(alt).toContain('5 Claude finishes (1 pedal).')
+  })
+
+  test('counts are whole numbers and an unknown action is not named, in the drawing and in the words alike', () => {
+    const odd = { ...base, counts: { start: 0.5, prompt: -1, before: Number.NaN, after: 2.7, finish: 1 } }
+    const alt = loopAlt(odd, '')
+    expect(alt).toMatch(/^The loop: 1 you send a message \(0 pedals\); then for each tool, 2 before the tool \(0 pedals\), 3 the tool runs, 4 after the tool \(2 pedals\)/)
+    // Half a script is no script: step 0 is neither drawn nor said.
+    expect(loopSvg(odd)).not.toContain('0 When a session starts')
+    for (const act of ['toString', 'bogus', 'constructor']) {
+      const pic = { ...base, act: act as unknown as LoopPicture['act'] }
+      expect(loopAlt(pic, '')).not.toContain('last action')
+      expect(loopSvg(pic)).not.toContain('last:')
+      expect(loopSvg(pic)).toContain('the tool itself')
+    }
+    // Step 0 and the last action appear in the drawing exactly when the words say them.
+    for (const pic of [base, { ...base, counts: { ...base.counts, start: 2 } }, { ...base, act: 'look' as const }, { ...base, counts: { ...base.counts, start: 1 }, act: 'change' as const }]) {
+      const svg = loopSvg(pic)
+      const words = loopAlt(pic, '')
+      expect(svg.includes('0 When a session starts')).toBe(words.includes('0 when a session starts'))
+      expect(svg.includes('last: ')).toBe(words.includes('last action: '))
+    }
   })
 })

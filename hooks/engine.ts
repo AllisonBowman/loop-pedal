@@ -971,7 +971,8 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
         itemIds: [h.id],
       })
     }
-    if (/^mcp__[^_]+(?:_[^_]+)*$/.test(h.matcher) && !h.matcher.includes('__', 5)) {
+    // Only a plain server name. A pattern (mcp__.*) or a list (mcp__memory|Bash) does match tools.
+    if (/^mcp__[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*$/.test(h.matcher) && !h.matcher.includes('__', 5)) {
       findings.push({
         id: `mcpmatch:${h.id}`,
         severity: 'warn',
@@ -1058,7 +1059,7 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
       id: 'disable-all-hooks',
       severity: 'warn',
       title: 'All hooks are switched off',
-      detail: `disableAllHooks is true in ${SOURCE_LABEL[disable.source!]}, so none of the ${hooks.length} hooks on this board run (managed hooks excepted).`,
+      detail: `disableAllHooks is true in ${SOURCE_LABEL[disable.source!]}, so none of the ${hooks.length} hooks on this board run${disable.source === 'policy' ? '' : ' (managed hooks excepted)'}.`,
       itemIds: [`${disable.source}|setting|disableAllHooks`],
     })
   }

@@ -220,7 +220,8 @@ export function stackAlt(layers: readonly StackLayer[]): string {
 
 export type Decision = 'allow' | 'ask' | 'deny'
 export type HistoryPicture = {
-  ran: number
+  /** Calls that went ahead without a question. A call you approved also ran, so this is not "ran". */
+  unasked: number
   asked: number
   blocked: number
   recent: readonly Decision[]
@@ -234,7 +235,10 @@ const BAR_MIN = 6
 /** How many of the latest calls the strip shows. */
 const STRIP_MAX = 40
 
-/** One call on the strip: a disc ran, a diamond asked, a square was blocked. */
+/** The calls the strip shows, oldest first: the last 40 whose decision is one of the three. The drawing and its words both read this. */
+const stripOf = (p: HistoryPicture): Decision[] => p.recent.filter(d => Object.hasOwn(DECISION_TONE, d)).slice(-STRIP_MAX)
+
+/** One call on the strip: a disc was not asked, a diamond asked, a square was blocked. */
 function pip(x: number, y: number, d: Decision): string {
   const tone = DECISION_TONE[d] ?? 'mute'
   if (d === 'ask') return `<path class="${tone}" d="M${x} ${y - 6}L${x + 6} ${y}L${x} ${y + 6}L${x - 6} ${y}Z"/>`
@@ -243,7 +247,7 @@ function pip(x: number, y: number, d: Decision): string {
 }
 
 export function historySvg(p: HistoryPicture): string {
-  const counts: [Decision, number, string][] = [['allow', int(p.ran), 'ran'], ['ask', int(p.asked), 'asked'], ['deny', int(p.blocked), 'blocked']]
+  const counts: [Decision, number, string][] = [['allow', int(p.unasked), 'not asked'], ['ask', int(p.asked), 'asked'], ['deny', int(p.blocked), 'blocked']]
   const total = counts.reduce((a, [, n]) => a + n, 0)
   const parts: string[] = []
   const bx = 12
@@ -272,7 +276,7 @@ export function historySvg(p: HistoryPicture): string {
     parts.push(`<text class="s" x="${x + 16 + String(n).length * 9}" y="50">${word}</text>`)
   })
   // The last calls in order: oldest first, read left to right and then down, like text.
-  const recent = p.recent.slice(-STRIP_MAX)
+  const recent = stripOf(p)
   const perRow = 20
   const rows = Math.max(1, Math.ceil(recent.length / perRow))
   const top = 72
@@ -287,15 +291,15 @@ export function historySvg(p: HistoryPicture): string {
   return doc(top + rows * 18 + (recent.length ? 18 : 10), parts)
 }
 
-const DECISION_WORD: Record<Decision, string> = { allow: 'ran', ask: 'asked', deny: 'blocked' }
+const DECISION_WORD: Record<Decision, string> = { allow: 'not asked', ask: 'asked', deny: 'blocked' }
 
 /** "This session", or "The last 150 tool calls" once older calls have dropped off the list. */
 const scopeWords = (window: number | undefined): string => (window && int(window) > 0 ? `The last ${plural(int(window), 'tool call')}` : 'This session')
 
 export function historyAlt(p: HistoryPicture): string {
-  const recent = p.recent.slice(-STRIP_MAX).flatMap(d => (Object.hasOwn(DECISION_WORD, d) ? [DECISION_WORD[d]] : []))
+  const recent = stripOf(p).map(d => DECISION_WORD[d])
   const order = recent.length ? ` The last ${plural(recent.length, 'call')}, oldest first: ${recent.join(', ')}.` : ''
-  return `${scopeWords(p.window)}: ${plural(int(p.ran), 'tool call')} ran, ${int(p.asked)} asked you first, ${int(p.blocked)} blocked.${order}`
+  return `${scopeWords(p.window)}: ${plural(int(p.unasked), 'tool call')} ran without asking, ${int(p.asked)} asked you first, ${int(p.blocked)} blocked.${order}`
 }
 
 // --- To check: how many of each kind ----------------------------------------------
@@ -331,7 +335,8 @@ export function checksAlt(p: ChecksPicture): string {
 
 /** `partial`: switched on, but some of its rules are no longer in the settings file. */
 export type PresetState = 'on' | 'off' | 'partial'
-const PRESET_WORD: Record<PresetState, string> = { on: 'on', off: 'off', partial: 'rules missing' }
+/** Fixed words under each pin. Careful and Away sit 66px apart and can both be partial, so the word is short. */
+const PRESET_WORD: Record<PresetState, string> = { on: 'on', off: 'off', partial: 'partly on' }
 export type DialPicture = { careful: PresetState; away: PresetState; sprint: PresetState }
 
 export function dialSvg(p: DialPicture): string {
@@ -355,7 +360,7 @@ export function dialSvg(p: DialPicture): string {
   ]
   for (const [name, state, px, tone] of pins) {
     // Three looks, so a preset that lost rules never reads as fully on: a
-    // filled pin with a tick (on), a hollow red pin with a bar (rules missing), a hollow grey pin (off).
+    // filled pin with a tick (on), a hollow red pin with a bar (partly on: rules missing), a hollow grey pin (off).
     const isOn = state === 'on'
     const isPartial = state === 'partial'
     parts.push(`<line class="line ${isOn ? `${tone}-l` : isPartial ? 'no-l' : 'mute-l'}" x1="${px}" y1="${y - 26}" x2="${px}" y2="${y - 9}"/>`)

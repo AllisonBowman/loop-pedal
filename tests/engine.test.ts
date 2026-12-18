@@ -158,6 +158,25 @@ describe('lint', () => {
     for (const id of ['missing', 'event', 'matcher', 'if', 'mcpmatch', 'slow']) expect(ids).toContain(id)
   })
 
+  test('only a plain MCP server name is called a matcher that matches nothing', async () => {
+    const mk = (matcher: string): Layer => ({ source: 'user', settings: { hooks: { PreToolUse: [{ matcher, hooks: [{ type: 'command', command: 'echo x' }] }] } } })
+    const flagged = (matcher: string) => lint([mk(matcher)]).some(f => f.id.startsWith('mcpmatch:'))
+    for (const m of ['mcp__memory', 'mcp__my-server', 'mcp__my_server']) expect(flagged(m)).toBe(true)
+    // A pattern or a list does match tools, and so does a server with a tool named.
+    for (const m of ['mcp__.*', 'mcp__memory.*', 'mcp__memory__.*', 'mcp__memory|Bash', 'mcp__memory__create_entities', 'Bash', '']) expect(flagged(m)).toBe(false)
+  })
+
+  test('disableAllHooks says whose hooks still run', async () => {
+    const hooks = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo x' }] }] }
+    const mine = lint([{ source: 'user', settings: { disableAllHooks: true, hooks } }]).find(f => f.id === 'disable-all-hooks')
+    expect(mine?.detail).toContain('(managed hooks excepted)')
+    expect(mine?.itemIds).toEqual(['user|setting|disableAllHooks'])
+    // Set in the organisation's own file, it stops theirs too.
+    const theirs = lint([{ source: 'policy', settings: { disableAllHooks: true, hooks } }]).find(f => f.id === 'disable-all-hooks')
+    expect(theirs?.detail).not.toContain('excepted')
+    expect(theirs?.itemIds).toEqual(['policy|setting|disableAllHooks'])
+  })
+
   test('flags gate hooks stacked across layers (the old-hook-vs-new-workflow collision)', async () => {
     expect(ids).toContain('stack')
   })
