@@ -89,6 +89,11 @@ describe('command triage', () => {
 describe('rule triage', () => {
   test('blanket and interpreter rules are flagged', async () => {
     expect(classifyRule('Bash').risk).toBe('never')
+    // Only the bare tool and "*" alone are called every command. Other wildcard-only patterns stay flagged, with no such claim.
+    for (const rule of ['Bash', 'Bash(*)', 'PowerShell', 'PowerShell(*)']) expect(classifyRule(rule)).toEqual({ risk: 'never', why: 'any shell command at all' })
+    for (const rule of ['Bash(* *)', 'Bash(* * *)', 'Bash(**)', 'Bash(:*)', 'Bash()', 'Bash( )', 'Bash( * )', 'Bash(*:*)', 'PowerShell(:*)', 'PowerShell(* *)']) {
+      expect(classifyRule(rule)).toEqual({ risk: 'never', why: 'a pattern of wildcards or empty brackets alone, which may match most shell commands' })
+    }
     expect(classifyRule('Bash(*)').risk).toBe('never')
     expect(classifyRule('Bash(python *)').risk).toBe('never')
     expect(classifyRule('Bash(curl *)').risk).toBe('risky')
@@ -217,6 +222,35 @@ describe('lint', () => {
     expect(theirs?.title).toBe('All hooks are switched off')
     expect(theirs?.detail).toMatch(/, so none of the 3 hooks on this board run\.$/)
     expect(theirs?.itemIds).toEqual(['policy|setting|disableAllHooks'])
+    // One hook, or none, in the organisation's file: the sentence still reads as a sentence.
+    expect(off([{ source: 'policy', settings: { disableAllHooks: true, hooks } }])?.detail).toMatch(/, so the 1 hook on this board does not run\.$/)
+    expect(off([{ source: 'policy', settings: { disableAllHooks: true } }])?.detail).toMatch(/\. No hook is set on this board, so it switches nothing off yet\.$/)
+  })
+
+  test('To check never calls a pattern every command unless Claude Code does', async () => {
+    const broad = (rule: string) => lint([{ source: 'project', settings: { permissions: { allow: [rule] } } }]).find(f => f.id.startsWith('broad:'))
+    for (const rule of ['Bash(* *)', 'Bash(:*)', 'Bash()', 'Bash(**)']) {
+      expect(broad(rule)?.title).toBe(`Allow rule lets through more than it looks: ${rule}`)
+      expect(broad(rule)?.detail).toBe('a pattern of wildcards or empty brackets alone, which may match most shell commands. Claude can run whatever it matches without asking you.')
+    }
+    for (const rule of ['Bash', 'Bash(*)']) expect(broad(rule)?.detail).toMatch(/^any shell command at all\. Claude can run this without asking you\. Auto mode also drops rules this broad/)
+  })
+
+  test('a managed hook that never runs for its own reason is not said to still run', async () => {
+    const mine = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo mine' }] }] }
+    const off = (theirs: Record<string, unknown>) => lint([{ source: 'policy', settings: { hooks: theirs } }, { source: 'user', settings: { disableAllHooks: true, hooks: mine } }]).find(f => f.id === 'disable-all-hooks')
+    // A misspelt event, and a matcher that is the name of no tool: Claude Code runs neither.
+    for (const theirs of [
+      { PreToolUze: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo audit' }] }] },
+      { PreToolUse: [{ matcher: 'mcp__memory', hooks: [{ type: 'command', command: 'echo audit' }] }] },
+    ]) {
+      expect(off(theirs)?.title).toBe('All hooks are switched off')
+      expect(off(theirs)?.detail).toBe('disableAllHooks is true in You, every project (~/.claude/settings.json), so the 1 hook outside the managed file does not run.')
+    }
+    // One that does run is still named, beside one that does not.
+    const both = off({ PreToolUze: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo audit' }] }], PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo audit' }] }] })
+    expect(both?.title).toBe("Hooks are switched off, except your organisation's")
+    expect(both?.detail).toMatch(/so the 1 hook outside the managed file does not run\. The 1 in the managed file still runs\.$/)
   })
 
   test('the same rule in allow and in deny or ask is called dead only when the two are certain to match the same calls', async () => {
@@ -236,6 +270,13 @@ describe('lint', () => {
     expect(shadows([perms('project', { deny: ['Edit(*.env)'], ask: ['Edit(!sample.env)'], allow: ['Edit(*.env)'] })])).toBe(1)
     // The "!" pattern itself refuses nothing, so an allow with the same text is not dead because of it.
     expect(shadows([perms('project', { deny: ['Edit(!sample.env)'], allow: ['Edit(!sample.env)'] })])).toBe(0)
+    // A "!" cannot reopen a file inside a folder that is blocked as a whole, so that allow is still dead.
+    expect(shadows([perms('project', { deny: ['Read(secrets/)', 'Read(!secrets/ok.txt)'], allow: ['Read(secrets/)'] })])).toBe(1)
+    expect(shadows([perms('project', { deny: ['Read(./a/b/)', 'Read(!./a/b/c/**)'], allow: ['Read(./a/b/)'] })])).toBe(1)
+    // That is certain only of a folder named whole, and of a "!" that names something inside it.
+    for (const [deny, carve] of [['Read(secrets/)', 'Read(!secrets/)'], ['Read(secrets/)', 'Read(!secrets)'], ['Read(secrets/)', 'Read(!*.txt)'], ['Read(secrets/)', 'Read(!secretsold/ok.txt)'], ['Read(secrets/)', 'Read(!secrets/../ok.txt)'], ['Read(secrets/**)', 'Read(!secrets/ok.txt)'], ['Read(sec*/)', 'Read(!sec*/ok.txt)'], ['Read(../secrets/)', 'Read(!../secrets/ok.txt)']] as const) {
+      expect(shadows([perms('project', { deny: [deny, carve], allow: [deny] })])).toBe(0)
+    }
     // It reaches relative paths only: a path that names the disk or your home folder is not opened up.
     expect(shadows([perms('project', { deny: ['Read(~/notes/**)', 'Read(!~/notes/public/**)'], allow: ['Read(~/notes/**)'] })])).toBe(1)
   })

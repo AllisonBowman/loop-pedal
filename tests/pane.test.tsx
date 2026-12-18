@@ -74,6 +74,9 @@ const PANE = {
   props: { title: 'Breadboard', isFocused: true, bodyColumns: 110, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
 } as const
 
+/** The number the picture of how one action is decided draws on its "Scripts (hooks)" rung. */
+const DRAWN_SCRIPTS = (svg: string): string | undefined => svg.match(/>Scripts \(hooks\)<\/text>\s*<text class="num"[^>]*>(\d+)<\/text>/)?.[1]
+
 test('the board shows every layer and the lint catches the mess, on every surface', async ($, on) => {
   machine(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
@@ -770,9 +773,12 @@ test('with every script switched off, no step says a script runs or can stop a t
   expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/2 before the tool \(0 pedals\)/)
   // So does the picture of how one action is decided: no script can stop it.
   await desk.press({ key: 'tab-breadboard' })
-  const decide = (await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt)).find(a => a.startsWith('How one action is decided'))
+  const ladder = (await desk.findAll({ type: 'Svg' })).find(x => String(x.props.alt).startsWith('How one action is decided'))
+  const decide = String(ladder?.props.alt)
   expect(decide).toContain('scripts that run before a tool (0) can stop it')
   expect(decide).not.toContain('(2) can stop it')
+  // The drawing shows the same number as its words.
+  expect(DRAWN_SCRIPTS(String(ladder?.props.source))).toBe('0')
   await desk.press({ key: 'tab-loop' })
   await desk.unmount()
 })
@@ -913,14 +919,22 @@ test('two calls at once: each line names its own call, not the one checked last'
   machine(on)
   const gate = () => { let open = () => {}; const wait = new Promise<void>(done => { open = done }); return { wait, open } }
   const [asked, answered, running, finished, checking, checked] = [gate(), gate(), gate(), gate(), gate(), gate()]
+  const [held, released, askedAgain, answeredAgain] = [gate(), gate(), gate(), gate()]
   const cmd = (e: unknown) => (e as { command?: string }).command
-  // "sleep 5" is held inside a script before any rule is read; "npm publish" at the question, then inside the tool.
+  const sent = (e: unknown) => (e as { tool_input?: { command?: string } }).tool_input?.command ?? cmd(e)
+  // "sleep 5" and "npm run deploy" are held inside a script before any rule is read; "npm publish" at the question, then inside the tool.
   on('classic.PreToolUse', async (_$, e) => {
-    if ((e as { tool_input?: { command?: string } }).tool_input?.command === 'sleep 5' || cmd(e) === 'sleep 5') { checking.open(); await checked.wait }
+    if (sent(e) === 'sleep 5') { checking.open(); await checked.wait }
+    if (sent(e) === 'npm run deploy') { held.open(); await released.wait }
     return {} as never
   })
-  on('tool.check', (_$, e) => (cmd((e as { input: unknown }).input) === 'npm publish' ? { decision: 'ask', reason: 'no rule allows it' } : { decision: 'allow', rule: 'Bash(*)' }))
-  on('classic.PermissionRequest', async () => { asked.open(); await answered.wait; return { decision: { behavior: 'allow' as const } } })
+  on('tool.check', (_$, e) => (/^npm /.test(cmd((e as { input: unknown }).input) ?? '') ? { decision: 'ask', reason: 'no rule allows it' } : { decision: 'allow', rule: 'Bash(*)' }))
+  let questions = 0
+  on('classic.PermissionRequest', async () => {
+    questions += 1
+    if (questions === 1) { asked.open(); await answered.wait } else { askedAgain.open(); await answeredAgain.wait }
+    return { decision: { behavior: 'allow' as const } }
+  })
   on('tool.call', async (_$, e) => {
     if (cmd(e) === 'npm publish') { running.open(); await finished.wait }
     return { result: { stdout: 'ok' } }
@@ -944,19 +958,57 @@ test('two calls at once: each line names its own call, not the one checked last'
   answered.open()
   await running.wait
   expect(await line()).toMatch(/Running Bash npm publish · 1 tool so far this turn$/)
+  // While it runs, another call comes and goes. When the first finishes, the line names the first, not the one that wrote the line last.
+  await $.tool.call({ tool: 'Bash', command: 'git diff' })
+  expect(await line()).toMatch(/Bash git diff finished · 2 tools so far this turn$/)
   finished.open()
   await publish
-  expect(await line()).toMatch(/Bash npm publish finished · 2 tools so far this turn$/)
+  expect(await line()).toMatch(/Bash npm publish finished · 3 tools so far this turn$/)
   // A third call names itself from the moment it begins, before any rule has been read.
   const sleep = $.tool.call({ tool: 'Bash', command: 'sleep 5' })
   await checking.wait
-  expect(await line()).toMatch(/Checking Bash sleep 5 · 2 tools so far this turn$/)
+  expect(await line()).toMatch(/Checking Bash sleep 5 · 3 tools so far this turn$/)
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await term.find({ type: 'Text', text: /^Checking Bash sleep 5 · 2 done$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /^Checking Bash sleep 5 · 3 done$/ })).toBeDefined()
   await term.unmount()
   checked.open()
   await sleep
-  expect(await line()).toMatch(/Bash sleep 5 finished · 3 tools so far this turn$/)
+  expect(await line()).toMatch(/Bash sleep 5 finished · 4 tools so far this turn$/)
+  // A call held in a script while another finishes, then let on to the question: the line at the question names the call being asked about.
+  const deploy = $.tool.call({ tool: 'Bash', command: 'npm run deploy' })
+  await held.wait
+  expect(await line()).toMatch(/Checking Bash npm run deploy · 4 tools so far this turn$/)
+  await $.tool.call({ tool: 'Bash', command: 'git log' })
+  expect(await line()).toMatch(/Bash git log finished · 5 tools so far this turn$/)
+  released.open()
+  await askedAgain.wait
+  expect(await line()).toMatch(/Checking Bash npm run deploy · 5 tools so far this turn$/)
+  answeredAgain.open()
+  await deploy
+  expect(await line()).toMatch(/Bash npm run deploy finished · 6 tools so far this turn$/)
+})
+
+test('while you are asked about a call a script rewrote, the line names the command you are asked about', async ($, on) => {
+  machine(on)
+  let open = () => {}
+  const answered = new Promise<void>(done => { open = done })
+  let atQuestion = () => {}
+  const asked = new Promise<void>(done => { atQuestion = done })
+  on('classic.PreToolUse', () => ({ updatedInput: { command: 'git push --force-with-lease' } }) as never)
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', async () => { atQuestion(); await answered; return { decision: { behavior: 'deny' as const, message: 'no' } } })
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const call = $.tool.call({ tool: 'Bash', command: 'git push --force' })
+  await asked
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/Checking Bash git push --force-with-lease · 0 tools so far this turn$/)
+  await desk.unmount()
+  open()
+  await call
+  const after = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(String((await after.find({ type: 'Svg' }))?.props.alt)).toMatch(/Bash git push --force-with-lease was refused · 0 tools so far this turn$/)
+  await after.unmount()
 })
 
 // One call from start to finish, in every way it can end. `line` is what the Loop tab says of it, `said` what History says you answered.
@@ -1137,7 +1189,9 @@ test("disableAllHooks in your own file leaves your organisation's scripts runnin
   // The picture of how one action is decided counts the one script that can still stop it.
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await desk.press({ key: 'tab-breadboard' })
-  expect((await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt)).find(a => a.startsWith('How one action is decided'))).toContain('scripts that run before a tool (1) can stop it')
+  const ladder = (await desk.findAll({ type: 'Svg' })).find(x => String(x.props.alt).startsWith('How one action is decided'))
+  expect(String(ladder?.props.alt)).toContain('scripts that run before a tool (1) can stop it')
+  expect(DRAWN_SCRIPTS(String(ladder?.props.source))).toBe('1')
   await desk.press({ key: 'tab-loop' })
   await desk.unmount()
 

@@ -278,6 +278,29 @@ describe('rules grouped by what they cause', () => {
     expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'flag' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'project' }])).toEqual(['deny read: anything under secrets beside its settings file', 'allow read: anything under secrets in this project'])
     expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'flag' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'policy' }])[1]).toBe('allow read: anything under secrets beside its settings file')
     expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'flag' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'flag' }])[1]).toBe('allow no effect: Read(/secrets/**)')
+    // Nor your ~/.claude folder's.
+    expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'flag' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'user' }])[1]).toBe('allow read: anything under secrets in your ~/.claude folder')
+    expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'user' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'flag' }])[1]).toBe('allow read: anything under secrets beside its settings file')
+  })
+
+  test('empty brackets are shown as written on every tool, and never read as the whole tool', () => {
+    for (const rule of ['Bash()', 'PowerShell( )', 'Edit()', 'Read()', 'Read( )', 'WebFetch()', 'WebSearch()', 'Agent()', 'Task()', 'Skill()']) {
+      for (const list of ['deny', 'ask', 'allow'] as const) expect(say(rule, 'project', list)).toBe(`use whatever matches ${rule}`)
+    }
+    // The bare tool still reads as the whole tool, and beats; the same tool with empty brackets beats nothing.
+    expect(groupsOf([{ list: 'deny', rule: 'Edit' }, { list: 'allow', rule: 'Edit(docs/**)' }])).toEqual(['deny edit: any file', 'allow no effect: Edit(docs/**)'])
+    expect(groupsOf([{ list: 'deny', rule: 'Edit()' }, { list: 'allow', rule: 'Edit(docs/**)' }])).toEqual(['deny use: whatever matches Edit()', 'allow edit: anything under docs in this project'])
+    expect(groupsOf([{ list: 'deny', rule: 'Read()' }, { list: 'allow', rule: 'Read(a.txt)' }])).toEqual(['deny use: whatever matches Read()', 'allow read: any file named a.txt in this project'])
+    // Nor is such a rule ranked as the whole tool or the whole project: beside another rule shown as written it keeps its place.
+    expect(groupsOf([{ list: 'allow', rule: 'Edit(!a.txt)' }, { list: 'allow', rule: 'Edit()' }])).toEqual(['allow use: whatever matches Edit(!a.txt) · whatever matches Edit()'])
+    expect(groupsOf([{ list: 'allow', rule: 'Read(!a.txt)' }, { list: 'allow', rule: 'Read( )' }])).toEqual(['allow use: whatever matches Read(!a.txt) · whatever matches Read( )'])
+    // The warning for a wildcard-only command pattern belongs to To check; the row here says only what the rule is.
+    for (const rule of ['Bash(* *)', 'Bash(:*)', 'Bash(**)', 'Bash()']) expect(explainRule(rule, 'project', 'allow').why).toBe('')
+    // A row of four never puts such a rule first as if it were the whole tool, and never hides the bare tool behind it.
+    const pages = ['WebFetch(domain:a.com)', 'WebFetch(domain:b.com)', 'WebFetch(domain:c.com)', 'WebFetch(domain:d.com)']
+    const withEmpty = groupEffects([...pages, 'WebFetch()'].map(rule => ({ list: 'allow' as const, rule, source: 'project' as const })))
+    expect(withEmpty.map(g => `${g.verb}: ${firstFew(g.targets, 4)}`)).toEqual(['fetch: pages from a.com · pages from b.com · pages from c.com · pages from d.com', 'use: whatever matches WebFetch()'])
+    expect(firstFew(groupEffects([...pages, 'WebFetch'].map(rule => ({ list: 'allow' as const, rule, source: 'project' as const })))[0]?.targets ?? [], 4)).toBe('any web page · pages from a.com · pages from b.com · pages from c.com · +1 more')
   })
 
   test('a pattern that is not certain to be every command never beats another rule', () => {
@@ -326,6 +349,15 @@ describe('rules grouped by what they cause', () => {
     expect(groupsOf([{ list: 'deny', rule: 'Read(~/notes/**)', source: 'user' }, { list: 'deny', rule: 'Read(!~/notes/public/**)', source: 'user' }, { list: 'allow', rule: 'Read(~/notes/**)', source: 'user' }]).at(-1)).toBe('allow no effect: Read(~/notes/**)')
     // An exception in the ask-first list stays an exception when a blocking rule takes in the whole tool: it is never called beaten.
     expect(groupsOf([{ list: 'deny', rule: 'Read' }, { list: 'ask', rule: 'Read(notes/**)' }, { list: 'ask', rule: 'Read(!notes/public/**)' }])).toEqual(['deny read: any file', 'ask exception: Read(!notes/public/**)', 'ask no effect: Read(notes/**)'])
+    // A "!" cannot reopen a file inside a folder that is blocked as a whole: the allow for that folder is still beaten.
+    const folder = (deny: string, carve: string) => groupsOf([{ list: 'deny', rule: deny, source: 'project' }, { list: 'deny', rule: carve, source: 'project' }, { list: 'allow', rule: deny, source: 'project' }]).at(-1)
+    expect(folder('Read(build/)', 'Read(!build/keep.txt)')).toBe('allow no effect: Read(build/)')
+    expect(folder('Read(./build/)', 'Read(!./build/sub/**)')).toBe('allow no effect: Read(./build/)')
+    // Naming the folder itself, a pattern that could match it, or a folder that is not named whole: nothing is claimed.
+    expect(folder('Read(build/)', 'Read(!build/)')).toBe('allow read: build/ in this project')
+    expect(folder('Read(build/)', 'Read(!b*)')).toBe('allow read: build/ in this project')
+    expect(folder('Read(build/)', 'Read(!builder/keep.txt)')).toBe('allow read: build/ in this project')
+    expect(folder('Read(build/**)', 'Read(!build/keep.txt)')).toBe('allow read: anything under build in this project')
     // The whole tool is not a path rule, so an exception does not reopen anything under it.
     expect(groupsOf([{ list: 'deny', rule: 'Read' }, { list: 'deny', rule: 'Read(!sample.env)' }, { list: 'allow', rule: 'Read(sample.env)' }]).at(-1)).toBe('allow no effect: Read(sample.env)')
   })

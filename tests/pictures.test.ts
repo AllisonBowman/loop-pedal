@@ -162,6 +162,30 @@ describe('the loop, in words', () => {
     expect(alt).toContain('5 Claude finishes (1 pedal).')
   })
 
+  test('the mark for a playing loop is drawn inside the box of the step that holds its pedal, and nowhere else', () => {
+    const full = { ...base, counts: { start: 1, prompt: 1, before: 1, after: 1, finish: 1 } }
+    const TITLE = { start: '0 When a session starts', prompt: '1 You send a message', before: '2 Before tool', after: '4 After tool', finish: '5 Claude finishes' } as const
+    expect(loopSvg(full)).not.toContain('class="dot"')
+    for (const beat of ['start', 'prompt', 'before', 'after', 'finish'] as const) {
+      const svg = loopSvg({ ...full, looped: { [beat]: true } })
+      const dots = [...svg.matchAll(/<circle class="dot" cx="([\d.]+)" cy="([\d.]+)"/g)]
+      expect(dots.length).toBe(1)
+      // The title sits 3 above the middle of its box and the mark 9 below it, at the box's left edge.
+      const title = svg.match(new RegExp(`x="([\\d.]+)" y="([\\d.]+)"[^>]*>${TITLE[beat]}<`))
+      expect(title).not.toBeNull()
+      expect(Math.round((Number(dots[0]![2]) - Number(title![2])) * 100)).toBe(1200)
+      expect(Number(dots[0]![1])).toBeLessThan(Number(title![1]))
+      // No other step's title is on that line of the drawing.
+      for (const other of Object.keys(TITLE) as (keyof typeof TITLE)[]) {
+        if (other === beat) continue
+        const t = svg.match(new RegExp(`x="([\\d.]+)" y="([\\d.]+)"[^>]*>${TITLE[other]}<`))
+        if (t) expect(Math.abs(Number(dots[0]![2]) - Number(t[2]) - 12) < 1 && Math.abs(Number(t[1]) - Number(title![1])) < 1).toBe(false)
+      }
+    }
+    // Two steps held by loops get two marks.
+    expect(loopSvg({ ...full, looped: { before: true, finish: true } }).split('class="dot"').length - 1).toBe(2)
+  })
+
   test('counts are whole numbers and an unknown action is not named, in the drawing and in the words alike', () => {
     const odd = { ...base, counts: { start: 0.5, prompt: -1, before: Number.NaN, after: 2.7, finish: 1 } }
     const alt = loopAlt(odd, '')

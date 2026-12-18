@@ -19,7 +19,7 @@
 // The phrases quote the person's own rules, so they are for Text only. They
 // never go into a drawing.
 
-import { RISK_ORDER, classifyRule, parseRule, sameTextBeats } from './engine'
+import { RISK_ORDER, classifyRule, isEveryCommand, parseRule, sameTextBeats } from './engine'
 import type { PlacedRule, Source } from './engine'
 import { actClassOf } from './ontology'
 import type { ActClass } from './ontology'
@@ -109,7 +109,6 @@ function trailing(spec: string): { head: string; star: string } | null {
  * the bare tool name and of "*" alone, and of no other pattern: "* *" needs a
  * space in the command, and ":*" is not given a meaning by itself.
  */
-const isEveryCommand = (content: string | undefined): boolean => content === undefined || content === '*'
 
 /** A Bash rule's pattern, said the way a person would. `spec` is never empty here. */
 function commandWords(spec: string | undefined): string {
@@ -141,7 +140,7 @@ function deadReason(tool: string, content: string | undefined): string {
 const CARVE = 'takes the paths it matches back out of the relative path rules listed before it in the same file'
 
 /** Reasons that only repeat the target, or say nothing a person can use. */
-const BORING_WHY = /^(any shell command at all$|a family|read-only$|unparsed|matches every|fetch any)|: a whole tool family|not recognised/
+const BORING_WHY = /^(any shell command at all$|a pattern of wildcards or empty brackets alone|a family|read-only$|unparsed|matches every|fetch any)|: a whole tool family|not recognised/
 
 /**
  * One rule, in plain words. Never throws: a rule it can't read is described
@@ -155,13 +154,11 @@ export function explainRule(rule: string, source?: Source, list?: ListName): Rul
   const act = actClassOf(p.tool)
   const dead = deadReason(p.tool, p.content)
   if (dead) return { act, verb: 'use', target: rule.trim(), why: '', dead }
+  // Empty brackets are given no meaning on Claude Code's pages, on any tool: not the whole tool, and not nothing.
+  if (p.content !== undefined && p.content.trim() === '') return { act, verb: 'use', target: asWritten(rule), why: '' }
   const cls = classifyRule(rule)
   const why = BORING_WHY.test(cls.why) ? '' : cls.why
-  if (p.tool === 'Bash' || p.tool === 'PowerShell') {
-    // Empty brackets are given no meaning on Claude Code's pages.
-    if (p.content !== undefined && p.content.trim() === '') return { act, verb: 'use', target: asWritten(rule), why: '' }
-    return { act, verb: 'run', target: commandWords(p.content), why }
-  }
+  if (p.tool === 'Bash' || p.tool === 'PowerShell') return { act, verb: 'run', target: commandWords(p.content), why }
   // File rules are read from Read(…) and Edit(…) alone. An Edit rule covers every tool that edits files.
   if (p.tool === 'Read' || p.tool === 'Edit') {
     if (p.content?.trim().startsWith('!')) {
@@ -271,6 +268,8 @@ function breadth(rule: string): number {
     return name === '' || name === '*' ? 0 : byRisk
   }
   if (p.content === undefined) return 0
+  // Empty brackets are shown as written, so they are not ranked as the whole tool or the whole project.
+  if (p.content.trim() === '') return byRisk
   if (p.tool === 'Read' || p.tool === 'Edit') {
     const c = p.content.trim()
     // "~" is the home folder only alone or before a slash: "~*" is a file name.

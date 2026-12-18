@@ -277,8 +277,19 @@ export function pathPattern(rule: string): string | undefined {
  * - it starts with one slash: that starts at each rule's own settings file, so
  *   the two can name different folders;
  * - it is relative, and a "!" pattern listed after it in the same list of the
- *   same file takes some paths back out of it.
+ *   same file takes some paths back out of it. One case is certain not to:
+ *   the rule names one folder as a whole ("build/"), and the "!" pattern
+ *   names something inside that folder. A "!" cannot reopen a file inside a
+ *   folder that is blocked as a whole.
  */
+const DOT_SEGMENT = /(^|\/)\.\.?(\/|$)/
+
+/** A relative path that names one folder as a whole, such as "build/" or "./a/b/": no wildcard in it. */
+function wholeFolder(path: string): string | undefined {
+  const p = path.replace(/^\.\//, '')
+  return /^[^*?[\]{}!\\]+\/$/.test(p) ? p : undefined
+}
+
 export function sameTextBeats(strict: PlacedRule, loose: PlacedRule, rules: readonly PlacedRule[]): boolean {
   const path = pathPattern(strict.rule)
   if (path === undefined) return true
@@ -286,7 +297,15 @@ export function sameTextBeats(strict: PlacedRule, loose: PlacedRule, rules: read
   if (/^\/(?!\/)/.test(path)) return anchorKey(strict.source) === anchorKey(loose.source)
   if (path.startsWith('//') || path === '~' || path.startsWith('~/')) return true
   const at = rules.indexOf(strict)
-  return !rules.some((r, i) => i > at && r.list === strict.list && r.source === strict.source && pathPattern(r.rule)?.startsWith('!'))
+  const folder = wholeFolder(path)
+  return !rules.some((r, i) => {
+    if (i <= at || r.list !== strict.list || r.source !== strict.source) return false
+    const other = pathPattern(r.rule)
+    if (!other?.startsWith('!')) return false
+    const inside = other.slice(1).replace(/^\.\//, '')
+    // A "." or ".." step in either one would make where it points uncertain, and the "!" pattern holds the folder's own steps.
+    return !(folder !== undefined && inside.length > folder.length && inside.startsWith(folder) && !DOT_SEGMENT.test(inside))
+  })
 }
 
 export type Risk = 'safe' | 'routine' | 'runs-code' | 'risky' | 'never'
@@ -704,6 +723,16 @@ export function classifyCommand(command: string): Classified {
 /** Read-only programs where a wildcard over their arguments is still read-only. */
 const WILDCARD_SAFE = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'diff', 'stat', 'du', 'tree', 'pwd', 'which', 'echo', 'jq'])
 
+/** The two spellings Claude Code's pages say match every command: the bare tool, and "*" alone in the brackets. */
+export const isEveryCommand = (content: string | undefined): boolean => content === undefined || content === '*'
+
+/**
+ * Stars, colons and spaces alone, or empty brackets. "* *" needs a space in the
+ * command, and the pages say nothing of the rest, so none of these is called
+ * every command. Any of them may still let most commands through.
+ */
+export const WILDCARDS_ALONE = 'a pattern of wildcards or empty brackets alone, which may match most shell commands'
+
 /** Classify a permission rule by what it would let through. */
 export function classifyRule(rule: string): Classified {
   const trimmed = rule.trim()
@@ -712,7 +741,8 @@ export function classifyRule(rule: string): Classified {
   if (!p) return { risk: 'risky', why: 'unparsed rule' }
   const content = p.content?.trim()
   if (p.tool === 'Bash' || p.tool === 'PowerShell') {
-    if (content === undefined || content === '' || /^[\s*:]*$/.test(content)) return { risk: 'never', why: 'any shell command at all' }
+    if (isEveryCommand(p.content)) return { risk: 'never', why: 'any shell command at all' }
+    if (content === undefined || content === '' || /^[\s*:]*$/.test(content)) return { risk: 'never', why: WILDCARDS_ALONE }
     const star = content.indexOf('*')
     const trailing = /(\s\*|:\*|\*)$/.test(content)
     if (star === 0) return { risk: 'never', why: 'a leading wildcard matches any program' }
@@ -873,7 +903,10 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
         id: `broad:${r.id}`,
         severity: 'high',
         title: `Allow rule lets through more than it looks: ${r.rule}`,
-        detail: `${c.why}. Claude can run this without asking you. Auto mode also drops rules this broad when it starts, so it behaves differently there.`,
+        // Nothing is said of auto mode for a pattern whose reach is not certain.
+        detail: c.why === WILDCARDS_ALONE
+          ? `${c.why}. Claude can run whatever it matches without asking you.`
+          : `${c.why}. Claude can run this without asking you. Auto mode also drops rules this broad when it starts, so it behaves differently there.`,
         itemIds: [r.id],
         fix: EDITABLE.has(r.source) ? { kind: 'remove-rule', itemId: r.id, tightens: true } : undefined,
       })
@@ -1117,14 +1150,16 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
   if (disable.value === true) {
     // In the managed file the switch stops every hook. Anywhere else it leaves the managed file's hooks running.
     const everywhere = disable.source === 'policy'
-    const managed = everywhere ? 0 : hooks.filter(h => h.source === 'policy').length
-    const off = hooks.length - managed
+    // A managed hook that never runs for a reason of its own (a misspelt event, an "if" its event ignores,
+    // a matcher that matches no tool) is not one that still runs.
+    const neverRuns = (h: HookItem) => findings.some(f => f.id === `event:${h.id}` || f.id === `if:${h.id}` || f.id === `mcpmatch:${h.id}`)
+    const managed = everywhere ? 0 : hooks.filter(h => h.source === 'policy' && !neverRuns(h)).length
+    const off = everywhere ? hooks.length : hooks.filter(h => h.source !== 'policy').length
     const where = `disableAllHooks is true in ${SOURCE_LABEL[disable.source!]}`
-    const stopped = everywhere
-      ? `${where}, so none of the ${hooks.length} hooks on this board run.`
-      : off === 0
-        ? `${where}. No hook outside the managed file is set, so it switches nothing off yet.`
-        : `${where}, so ${off === 1 ? 'the 1 hook outside the managed file does not run' : `none of the ${off} hooks outside the managed file run`}.`
+    const scope = everywhere ? 'on this board' : 'outside the managed file'
+    const stopped = off === 0
+      ? `${where}. No hook ${everywhere ? 'is set on this board' : 'outside the managed file is set'}, so it switches nothing off yet.`
+      : `${where}, so ${off === 1 ? `the 1 hook ${scope} does not run` : `none of the ${off} hooks ${scope} run`}.`
     findings.push({
       id: 'disable-all-hooks',
       severity: 'warn',
