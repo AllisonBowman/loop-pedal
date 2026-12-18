@@ -93,8 +93,12 @@ describe('the history picture', () => {
     const svg = historySvg({ unasked: 150, asked: 0, blocked: 0, recent: calls(150) })
     expect(svg).toContain('>not asked<')
     expect(svg).not.toContain('>ran<')
-    // Of 150 calls with one old block, the alt lists the newest 40: the block is not among them.
-    expect(historyAlt({ unasked: 149, asked: 0, blocked: 1, recent: ['deny', ...calls(149)] })).not.toContain(', blocked')
+    // Of 150 calls with one old block, the alt lists the newest 40: the block is counted, and is not among the calls listed.
+    const old = historyAlt({ unasked: 149, asked: 0, blocked: 1, recent: ['deny', ...calls(149)] })
+    expect(old).toContain(', 1 blocked. The last 40 calls, oldest first: not asked, ')
+    expect(old.split('oldest first: ')[1]).not.toContain('blocked')
+    // A block among the newest 40 is listed, in its place.
+    expect(historyAlt({ unasked: 149, asked: 0, blocked: 1, recent: [...calls(148), 'deny', 'allow'] }).split('oldest first: ')[1]).toMatch(/not asked, blocked, not asked\.$/)
   })
 })
 
@@ -106,7 +110,7 @@ describe('the presets dial', () => {
     for (const id of ['careful', 'away', 'sprint'] as const) {
       const svg = dialSvg({ careful: 'on', away: 'on', sprint: 'on', [id]: 'partial' })
       const x = PIN_X[id]
-      expect(svg).toContain(`<text class="xs no-t" ${label(x, 'partly on')}`)
+      expect(svg).toContain(`<text class="xs no-t" ${label(x, 'rules gone')}`)
       // Its pin is hollow, in the warning colour, with a bar and a dot inside: only a preset that is whole gets the filled pin with a tick.
       expect(svg).not.toContain(`<path class="ink" transform="translate(${x} 74)"`)
       expect(svg).toContain(`<circle class="hollow no-l" cx="${x}" cy="74" r="8"/><rect class="no" x="${x - 1}" y="69" width="2" height="6" rx="1"/><circle class="no" cx="${x}" cy="78" r="1.2"/>`)
@@ -115,18 +119,22 @@ describe('the presets dial', () => {
     const svg = dialSvg({ careful: 'on', away: 'partial', sprint: 'off' })
     expect(svg).toContain(`<text class="xs" ${label(62, 'on')}`)
     expect(svg).toContain(`<text class="xs" ${label(268, 'off')}`)
-    expect(dialSvg({ careful: 'on', away: 'on', sprint: 'off' })).not.toContain('partly on')
-    expect(dialAlt({ careful: 'on', away: 'partial', sprint: 'off' })).toBe('Presets on a scale from Claude asks more to asks less: Careful (on) and Away (on, but some of its rules are missing) make Claude ask more; Sprint (off) makes it ask less.')
+    expect(dialSvg({ careful: 'on', away: 'on', sprint: 'off' })).not.toContain('rules gone')
+    // The words hold whether a few rules are gone or all of them: nothing says how much of the preset is left.
+    expect(svg).not.toMatch(/partly|some/)
+    expect(dialAlt({ careful: 'on', away: 'partial', sprint: 'off' })).toBe('Presets on a scale from Claude asks more to asks less: Careful (on) and Away (on, with rules gone from the file) make Claude ask more; Sprint (off) makes it ask less.')
   })
 
   test('Careful and Away can both have lost rules, and each says so under its own pin', () => {
     // Every Careful rule is also an Away rule, so removing one leaves both in this state.
     const svg = dialSvg({ careful: 'partial', away: 'partial', sprint: 'off' })
-    expect(svg).toContain(`<text class="xs no-t" ${label(62, 'partly on')}`)
-    expect(svg).toContain(`<text class="xs no-t" ${label(128, 'partly on')}`)
+    expect(svg).toContain(`<text class="xs no-t" ${label(62, 'rules gone')}`)
+    expect(svg).toContain(`<text class="xs no-t" ${label(128, 'rules gone')}`)
     expect((svg.match(/<path class="ink"/g) ?? []).length).toBe(0)
-    // The two words sit 66px apart. At 10px type nine letters stay under that.
-    expect('partly on'.length).toBeLessThanOrEqual(9)
+    // The two words sit 66px apart. At 10px type eleven letters stay under that, so the word drawn must be that short.
+    const drawn = [...svg.matchAll(/<text class="xs no-t"[^>]*>([^<]*)<\/text>/g)].map(m => m[1] ?? '')
+    expect(drawn).toEqual(['rules gone', 'rules gone'])
+    for (const word of drawn) expect(word.length).toBeLessThanOrEqual(11)
   })
 })
 
@@ -160,6 +168,16 @@ describe('the loop, in words', () => {
     expect(alt).toMatch(/^The loop: 1 you send a message \(0 pedals\); then for each tool, 2 before the tool \(0 pedals\), 3 the tool runs, 4 after the tool \(2 pedals\)/)
     // Half a script is no script: step 0 is neither drawn nor said.
     expect(loopSvg(odd)).not.toContain('0 When a session starts')
+    // The drawing's own count lines are whole numbers too: 2.7 is drawn as 2, and nothing below none.
+    const drawn = [...loopSvg(odd).matchAll(/>((?:no|\S+) pedals?)</g)].map(m => m[1])
+    expect(drawn).toEqual(['no pedals', 'no pedals', '2 pedals', '1 pedal'])
+    expect(loopSvg(odd)).not.toMatch(/2\.7|-1|NaN/)
+    // The count of tools so far is whole as well, in the drawing and in the words.
+    for (const laps of [2.9, -3, Number.NaN]) {
+      const pic = { ...base, laps }
+      expect(loopSvg(pic)).not.toMatch(/2\.9|-3|NaN/)
+      expect(loopAlt(pic, '')).not.toMatch(/2\.9|-3|NaN/)
+    }
     for (const act of ['toString', 'bogus', 'constructor']) {
       const pic = { ...base, act: act as unknown as LoopPicture['act'] }
       expect(loopAlt(pic, '')).not.toContain('last action')

@@ -90,6 +90,8 @@ export type ActivityRow = {
   setting?: string
   reason?: string
   outcome?: 'ran' | 'refused'
+  /** The call was let through, or you said yes to it, and then it came back refused. */
+  stopped?: boolean
   id?: string
   /** Classified from the full raw command at record time. */
   risk?: 'safe' | 'routine' | 'runs-code' | 'risky' | 'never'

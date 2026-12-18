@@ -251,6 +251,44 @@ export function parseRule(rule: string): ParsedRule | null {
   return m[2] === undefined ? { tool: m[1]! } : { tool: m[1]!, content: m[2] }
 }
 
+/** A rule and where it sits. `source` is its settings file, `list` the list it is in. */
+export type PlacedRule = { rule: string; source?: Source; list?: 'allow' | 'ask' | 'deny' }
+
+/**
+ * Which folder a path with one leading slash starts in, as a key. The
+ * project's two files share the project folder; your own file, the managed
+ * file and a file named at launch each start in a folder of their own.
+ */
+export const anchorKey = (source: Source | undefined): string => (source === 'user' || source === 'policy' || source === 'flag' ? source : 'project')
+
+/** The pattern of a Read or Edit rule that has one, or undefined for any other rule. */
+export function pathPattern(rule: string): string | undefined {
+  const p = parseRule(rule)
+  return p && (p.tool === 'Read' || p.tool === 'Edit') ? p.content?.trim() : undefined
+}
+
+/**
+ * Whether a blocking or ask-first rule decides every call that an allow rule
+ * with the same text would, so the allow never decides anything. `rules` is
+ * every rule, in the order the files list them.
+ *
+ * The same text is the same rule, except for a Read or Edit path in three cases:
+ * - it starts with "!": that takes paths back out of other rules and refuses nothing itself;
+ * - it starts with one slash: that starts at each rule's own settings file, so
+ *   the two can name different folders;
+ * - it is relative, and a "!" pattern listed after it in the same list of the
+ *   same file takes some paths back out of it.
+ */
+export function sameTextBeats(strict: PlacedRule, loose: PlacedRule, rules: readonly PlacedRule[]): boolean {
+  const path = pathPattern(strict.rule)
+  if (path === undefined) return true
+  if (path.startsWith('!')) return false
+  if (/^\/(?!\/)/.test(path)) return anchorKey(strict.source) === anchorKey(loose.source)
+  if (path.startsWith('//') || path === '~' || path.startsWith('~/')) return true
+  const at = rules.indexOf(strict)
+  return !rules.some((r, i) => i > at && r.list === strict.list && r.source === strict.source && pathPattern(r.rule)?.startsWith('!'))
+}
+
 export type Risk = 'safe' | 'routine' | 'runs-code' | 'risky' | 'never'
 
 export const RISK_ORDER: Record<Risk, number> = { safe: 0, routine: 1, 'runs-code': 2, risky: 3, never: 4 }
@@ -777,8 +815,25 @@ export const KNOWN_EVENTS = new Set([
   'SessionEnd',
 ])
 
-/** Events where a matcher is ignored (docs: no matcher support). */
-const NO_MATCHER = new Set(['UserPromptSubmit', 'Stop', 'CwdChanged', 'SubagentStop', 'SessionEnd', 'TeammateIdle', 'PostToolBatch', 'Interrupt'])
+/** Events where a matcher is ignored (hooks page: "no matcher support"). */
+const NO_MATCHER = new Set(['UserPromptSubmit', 'PostToolBatch', 'Stop', 'TeammateIdle', 'TaskCreated', 'TaskCompleted', 'WorktreeCreate', 'WorktreeRemove', 'MessageDisplay', 'CwdChanged'])
+
+/** Events whose matcher is compared with the tool's name. */
+export const TOOL_EVENTS: ReadonlySet<string> = new Set(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'PermissionDenied'])
+
+/**
+ * Whether a matcher on a tool event names MCP servers only, and so no tool.
+ *
+ * A matcher made of letters, digits, "_", "-", spaces, "," and "|" is a list
+ * of exact names, split on "|" or ",". An MCP tool's name is
+ * mcp__server__tool, so a name that stops at the server is the name of no tool.
+ * Anything else in the matcher makes it a pattern, which can match.
+ */
+export function matchesNoTool(matcher: string): boolean {
+  if (!/^[A-Za-z0-9_\- ,|]+$/.test(matcher)) return false
+  const names = matcher.split(/[|,]/).map(n => n.trim()).filter(Boolean)
+  return names.length > 0 && names.every(n => n.startsWith('mcp__') && !/^mcp__.+?__.+$/.test(n))
+}
 
 /** Events where a handler's `if` is evaluated; elsewhere a hook with `if` never runs. */
 const IF_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'PermissionDenied', 'PreSkillShellCommand'])
@@ -835,11 +890,10 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
   }
 
   // 2. Allow rules that a deny or ask rule elsewhere overrides (dead weight).
-  const denyOrAsk = new Map<string, RuleItem>()
-  for (const r of rules) if (r.list !== 'allow') denyOrAsk.set(r.rule.replace(/\s+/g, ' '), r)
+  const sameText = (a: RuleItem, b: RuleItem): boolean => a.rule.replace(/\s+/g, ' ') === b.rule.replace(/\s+/g, ' ')
   for (const r of rules) {
     if (r.list !== 'allow') continue
-    const hit = denyOrAsk.get(r.rule.replace(/\s+/g, ' '))
+    const hit = [...rules].reverse().find(s => s.list !== 'allow' && sameText(s, r) && sameTextBeats(s, r, rules))
     if (hit) {
       findings.push({
         id: `shadow:${r.id}`,
@@ -971,13 +1025,19 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
         itemIds: [h.id],
       })
     }
-    // Only a plain server name. A pattern (mcp__.*) or a list (mcp__memory|Bash) does match tools.
-    if (/^mcp__[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*$/.test(h.matcher) && !h.matcher.includes('__', 5)) {
+    // Only where the matcher is compared with a tool's name. A pattern (mcp__.*) or a list that names a real tool (mcp__memory|Bash) does match.
+    if (TOOL_EVENTS.has(h.event) && matchesNoTool(h.matcher)) {
+      const fixes = h.matcher
+        .split(/[|,]/)
+        .map(n => n.trim().replace(/_+$/, ''))
+        .filter(n => /^mcp__./.test(n))
+        .map(n => `${n}__.*`)
+      const fix = fixes.length === 0 ? '' : ` Use "${fixes.join('|')}" to match every tool on ${fixes.length === 1 ? 'that server' : 'those servers'}.`
       findings.push({
         id: `mcpmatch:${h.id}`,
         severity: 'warn',
         title: `Matcher "${h.matcher}" matches nothing`,
-        detail: `A bare MCP server name matches no tool. Use "${h.matcher}__.*" to match every tool on that server.`,
+        detail: `${fixes.length > 1 ? 'Bare MCP server names match' : 'A bare MCP server name matches'} no tool.${fix}`,
         itemIds: [h.id],
       })
     }
@@ -1055,11 +1115,21 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
   // 6. Settings that quietly change everything.
   const disable = effective(layers, 'disableAllHooks')
   if (disable.value === true) {
+    // In the managed file the switch stops every hook. Anywhere else it leaves the managed file's hooks running.
+    const everywhere = disable.source === 'policy'
+    const managed = everywhere ? 0 : hooks.filter(h => h.source === 'policy').length
+    const off = hooks.length - managed
+    const where = `disableAllHooks is true in ${SOURCE_LABEL[disable.source!]}`
+    const stopped = everywhere
+      ? `${where}, so none of the ${hooks.length} hooks on this board run.`
+      : off === 0
+        ? `${where}. No hook outside the managed file is set, so it switches nothing off yet.`
+        : `${where}, so ${off === 1 ? 'the 1 hook outside the managed file does not run' : `none of the ${off} hooks outside the managed file run`}.`
     findings.push({
       id: 'disable-all-hooks',
       severity: 'warn',
-      title: 'All hooks are switched off',
-      detail: `disableAllHooks is true in ${SOURCE_LABEL[disable.source!]}, so none of the ${hooks.length} hooks on this board run${disable.source === 'policy' ? '' : ' (managed hooks excepted)'}.`,
+      title: managed > 0 ? "Hooks are switched off, except your organisation's" : 'All hooks are switched off',
+      detail: managed > 0 ? `${stopped} The ${managed} in the managed file still ${managed === 1 ? 'runs' : 'run'}.` : stopped,
       itemIds: [`${disable.source}|setting|disableAllHooks`],
     })
   }
@@ -1105,8 +1175,10 @@ export type Decision = {
   hook?: string
   setting?: string
   reason?: string
-  /** For asks: whether it ended up running (the person approved). */
+  /** For asks: what the person answered. 'ran' is a yes. */
   outcome?: 'ran' | 'refused'
+  /** The call was let through, or approved, and then came back refused. */
+  stopped?: boolean
   /** Classified from the FULL raw command when it was recorded (never from the redacted, shortened subject). */
   risk?: Risk
   /** Family name for suggestions, computed from the raw command ('' = none). */
@@ -1648,7 +1720,7 @@ export function briefing(
   if (recent.length === 0) lines.push('- none recorded yet in this session')
   for (const d of recent.slice(-30)) {
     const by = d.rule ? ` rule ${d.rule}` : d.hook ? ` hook ${d.hook}` : d.setting ? ` setting ${d.setting}` : ''
-    lines.push(`- ${d.decision.toUpperCase()} ${d.tool} ${JSON.stringify(d.subject)}${by}${d.reason ? ` (${d.reason})` : ''}${d.outcome ? ` → ${d.outcome}` : ''}`)
+    lines.push(`- ${d.decision.toUpperCase()} ${d.tool} ${JSON.stringify(d.subject)}${by}${d.reason ? ` (${d.reason})` : ''}${d.outcome ? ` → ${d.outcome === 'ran' ? 'approved' : 'refused'}` : ''}${d.stopped ? ' → then refused' : ''}`)
   }
   return redact(lines.join('\n'))
 }

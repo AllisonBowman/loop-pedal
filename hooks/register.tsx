@@ -998,6 +998,11 @@ async function recordOutcome($: $T, id: string, outcome: 'ran' | 'refused'): Pro
   await $.store.set(key, countFriction(counts, done))
 }
 
+/** A call that was let through, or that you said yes to, and then came back refused: it is not one that ran. */
+async function markStopped($: $T, id: string): Promise<void> {
+  await update($, activityAtom, rows => rows.map(r => (r.id === id && didRun(r) ? { ...r, stopped: true } : r)))
+}
+
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
@@ -1078,7 +1083,7 @@ type EffectRule = { list: ListName; rule: string; source?: Source }
 const LIST_WORD: Record<ListName, string> = { allow: 'Runs without asking', ask: 'Asks you first', deny: 'Blocked' }
 const LIST_COLOR: Record<ListName, string> = { allow: 'success', ask: 'warning', deny: 'error' }
 const LIST_MARK: Record<ListName, string> = { allow: '✓', ask: '?', deny: '✕' }
-const OUTCOME_WORD: Record<ListName, string> = { allow: 'Ran', ask: 'Asked you', deny: 'Blocked' }
+const OUTCOME_WORD: Record<ListName, string> = { allow: 'Not asked', ask: 'Asked you', deny: 'Blocked' }
 /** How the calls were decided, for a count. A call you were asked about and approved also ran, so the first is not "ran". */
 const TALLY_WORD: Record<ListName, string> = { allow: 'not asked', ask: 'asked you', deny: 'blocked' }
 
@@ -1215,15 +1220,24 @@ const BEAT_OF_EVENT: Record<string, LoopBeat> = {
   Stop: 'finish',
 }
 
-/** Calls the engine has let start (tool.run). Read once when the call resolves, to tell "refused" from "ran and failed". */
-const started = new Set<string>()
-/** Calls that have begun and not yet resolved: one of these may still be waiting for your answer. */
-const inFlight = new Set<string>()
+/**
+ * What is known of each tool call that has begun and not yet resolved, by its id.
+ *
+ * - `allowed`: the engine let it start (tool.run fired). For a call you were asked about, that means the answer was yes.
+ * - `answered`: the run came back with a result or an error, not a refusal. A hook beneath this one can
+ *   still refuse a call that was let start, or withhold its answer; from here the two look the same.
+ * - `subject`: the call as it was checked or let through, which is after any script rewrote it.
+ *
+ * An id is here from the moment the call begins until its outcome is written, so
+ * a turn ending in between leaves it alone.
+ */
+type OpenCall = { allowed: boolean; answered: boolean; subject?: string }
+const openCalls = new Map<string, OpenCall>()
 
 const PHASE_BEAT: Record<Live['phase'], LoopBeat | null> = { idle: null, prompt: 'prompt', before: 'before', tool: 'tool', after: 'after', finish: 'finish' }
 
-/** Whether a recorded call went on to run: let through, or asked and answered yes. */
-const didRun = (r: ActivityRow): boolean => r.decision === 'allow' || (r.decision === 'ask' && r.outcome === 'ran')
+/** Whether a recorded call went on to run: let through, or asked and answered yes, and not refused after that. */
+const didRun = (r: ActivityRow): boolean => (r.decision === 'allow' || (r.decision === 'ask' && r.outcome === 'ran')) && !r.stopped
 
 /** The history holds this many calls at most; once it is full the counts are of the last so-many, not the session. */
 const windowOf = (acts: readonly ActivityRow[]): number | undefined => (acts.length >= ACTIVITY_MAX ? ACTIVITY_MAX : undefined)
@@ -1282,11 +1296,12 @@ function Effects(els: Els, key: string, rules: readonly EffectRule[], max: numbe
           // Only the mode the files start in is known here, so this is said of that mode, not of now.
           ...(list === 'ask' && ctx.mode === 'dontAsk' ? [<Text key={`${key}-ask-mode`} dimColor>{"  Your files start in Don't ask mode, where these are refused, not asked."}</Text>] : []),
           ...mine.map(g =>
-            g.dead ? (
-              // Rules Claude Code never applies: still counted above, and shown as written with the reason.
-              <Box key={`${key}-${list}-dead`} flexDirection="column" paddingLeft={2}>
+            g.dead || g.carve ? (
+              // Rules that decide nothing themselves (never applied, or an exception to the rules before them):
+              // still counted above, and shown as written with the reason.
+              <Box key={`${key}-${list}-${g.dead ? 'dead' : 'carve'}`} flexDirection="column" paddingLeft={2}>
                 <Box flexDirection="row" columnGap={1}>
-                  <Text bold color="warning">{`no effect · ${g.count}`}</Text>
+                  <Text bold color={g.dead ? 'warning' : undefined}>{`${g.verb} · ${g.count}`}</Text>
                   <Box flexShrink={1}>
                     <Text>{firstFew(g.targets, max)}</Text>
                   </Box>
@@ -1316,9 +1331,6 @@ function rulesOf(snap: Snapshot): EffectRule[] {
   return itemsOf(snap).flatMap(i => (i.kind === 'rule' ? [{ list: i.list, rule: i.rule, source: i.source }] : []))
 }
 
-/** Tool events: the ones whose matcher picks tools. */
-const TOOL_EVENTS: ReadonlySet<string> = new Set(['PreToolUse', 'PermissionRequest', 'PostToolUse', 'PostToolUseFailure'])
-
 /**
  * Why a script set in the files never runs, in a few words, or undefined when
  * it does. Read from the same findings the To check tab lists, so the two
@@ -1331,7 +1343,7 @@ function neverOf(hk: HookItem, findings: Snapshot['findings']): string | undefin
   if (off && (hk.source !== 'policy' || off.itemIds.some(id => id.startsWith('policy|')))) return 'all scripts are switched off (disableAllHooks)'
   if (has(`event:${hk.id}`)) return `Claude Code has no event called ${hk.event}`
   if (has(`if:${hk.id}`)) return `an "if" condition isn't supported on ${hk.event}`
-  if (TOOL_EVENTS.has(hk.event) && has(`mcpmatch:${hk.id}`)) return `its matcher ${hk.matcher} matches no tool`
+  if (has(`mcpmatch:${hk.id}`)) return `its matcher ${hk.matcher} matches no tool`
   return undefined
 }
 
@@ -1834,7 +1846,7 @@ function SettingsView(els: Els, $: $T, snap: Snapshot, width: number, help: bool
           return (
             <Box key={item.id} flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text>{cut(`  ${item.rule}`, Math.max(20, width - 4))}</Text>
-              {(e => (e.dead ? <Text color="warning">{`no effect: ${e.dead}`}</Text> : <Text dimColor>{`${e.verb} ${e.target}`}</Text>))(explainRule(item.rule, item.source, item.list))}
+              {(e => (e.dead ? <Text color="warning">{`no effect: ${e.dead}`}</Text> : e.carve ? <Text dimColor>{`exception: ${e.carve}`}</Text> : <Text dimColor>{`${e.verb} ${e.target}`}</Text>))(explainRule(item.rule, item.source, item.list))}
               {tag && tag.risk !== 'routine' && tag.risk !== 'safe' ? <Text color={tag.risk === 'never' ? 'error' : 'warning'}>[{ALLOW_TAG[tag.risk]}]</Text> : null}
               {canEdit && list === 'allow' ? <Button key={`drop-${item.id}`} label="Stop allowing" dimColor onPress={() => dropAllowRule($, item.id)} /> : null}
             </Box>
@@ -1997,7 +2009,7 @@ function HistoryView(els: Els, $: $T, snap: Snapshot, acts: ActivityRow[], width
       {rows.length === 0 ? <Text dimColor>Nothing yet.</Text> : null}
       {!help && acts.length > rows.length ? <Text dimColor>{`Latest ${rows.length} of ${acts.length}`}</Text> : null}
       {rows.map((r, i) => {
-        const answer = r.outcome === 'ran' ? ' · you said yes' : r.outcome === 'refused' ? ' · you said no' : ''
+        const answer = `${r.outcome === 'ran' ? ' · you said yes' : r.outcome === 'refused' ? ' · you said no' : ''}${r.stopped ? ' · then refused' : ''}`
         return (
           <Box key={`a-${r.id ?? i}`} flexDirection="column">
             <Box flexDirection="row" gap={1}>
@@ -2079,7 +2091,7 @@ function changeText(id: string, patch: { allow?: string[]; ask?: string[]; deny?
 
 function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boolean) {
   const { Box, Text, Button } = els
-  // On, off, or on with some of its rules gone from the file: the third never reads as plain "on".
+  // On, off, or on with rules gone from the file (some of them or all): the third never reads as plain "on".
   const state = (id: string): PresetState => {
     const on = snap.profiles[id]
     return !on ? 'off' : on.missing?.length ? 'partial' : 'on'
@@ -2088,7 +2100,7 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
   const pin = (id: 'careful' | 'away' | 'sprint', name: string) => {
     const st = dial[id]
     const color = st === 'partial' ? 'error' : st === 'on' ? (id === 'sprint' ? 'success' : 'warning') : undefined
-    return <Text key={`pin-${id}`} bold={st !== 'off'} dimColor={st === 'off'} color={color}>{`${st === 'on' ? '●' : st === 'partial' ? '◐' : '○'} ${name}${st === 'partial' ? ' (rules missing)' : ''}`}</Text>
+    return <Text key={`pin-${id}`} bold={st !== 'off'} dimColor={st === 'off'} color={color}>{`${st === 'on' ? '●' : st === 'partial' ? '◐' : '○'} ${name}${st === 'partial' ? ' (rules gone)' : ''}`}</Text>
   }
   const scale = drawsPictures && 'Svg' in els ? (
     Picture(els, 'dial-picture', dialSvg(dial), dialAlt(dial))
@@ -2287,7 +2299,10 @@ export const register: Register = on => {
   on('tool.check', async ($, e, next) => {
     const verdict = await next(e)
     if (e.tool_use_id && !e.op) {
-      await setLive($, live => ({ phase: 'before', tool: e.tool, subject: cut(subjectOf(e.tool, e.input), 60), laps: live.laps }))
+      const checked = cut(subjectOf(e.tool, e.input), 60)
+      const open = openCalls.get(e.tool_use_id)
+      if (open) open.subject = checked
+      await setLive($, live => ({ phase: 'before', tool: e.tool, subject: checked, laps: live.laps }))
       const rec = await read($, recordingAtom).catch(() => null)
       if (rec?.on) await recordStep($, { id: e.tool_use_id, turn: 0, tool: e.tool, ...(e.tool === 'Bash' ? { command: rawSubjectOf(e.input) } : {}), decision: verdict.decision })
     }
@@ -2314,42 +2329,61 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e)) // an observer never decides: on any failure, core's verdict stands
 
   // The engine raises tool.run once a call has been allowed and is about to
-  // run, and never for a refusal. So a call that got here ran, whatever its
-  // result says, and a call that failed without getting here was refused.
+  // run, and never for a call that was blocked or that you said no to.
   on('tool.run', async ($, e, next) => {
-    if (e.tool_use_id) started.add(e.tool_use_id)
-    await setLive($, live => ({ phase: 'tool', tool: e.tool, subject: cut(subjectOf(e.tool, e), 60), laps: live.laps }))
-    return next(e)
+    const open = e.tool_use_id ? openCalls.get(e.tool_use_id) : undefined
+    const subject = cut(subjectOf(e.tool, e), 60)
+    if (open) {
+      open.allowed = true
+      open.subject = subject
+    }
+    await setLive($, live => ({ phase: 'tool', tool: e.tool, subject, laps: live.laps }))
+    const answer = await next(e)
+    if (open) open.answered = answer?.deny === undefined
+    return answer
   })
 
-  // Learn whether an ask was approved: the call either runs or it doesn't.
+  // Follow one call from start to finish. What the line and History say of it:
+  //
+  //   let start (tool.run)   the run came back    line          counted as run   if you were asked
+  //   no                     -                    was refused   no               you said no
+  //   yes                    a refusal            was refused   no               you said yes · then refused
+  //   yes                    a result or error    finished      yes              you said yes
+  //
+  // A call that something beneath answered with no tool.run at all counts as run unless the answer is a refusal or an error.
   on('tool.call', async ($, e, next) => {
+    const id = e.tool_use_id
     // Every line names this call, not whichever call was checked last: calls can overlap.
-    const subject = cut(subjectOf(e.tool, e), 60)
-    await setLive($, live => ({ phase: 'before', tool: e.tool, subject, laps: live.laps }))
-    if (e.tool_use_id) inFlight.add(e.tool_use_id)
-    let ran
-    let didStart = false
+    const sent = cut(subjectOf(e.tool, e), 60)
+    const open: OpenCall = { allowed: false, answered: false }
+    if (id) openCalls.set(id, open)
     try {
-      ran = await next(e)
-    } finally {
-      // Read once and forgotten, whether the call resolved or threw.
-      if (e.tool_use_id) {
-        inFlight.delete(e.tool_use_id)
-        didStart = started.delete(e.tool_use_id)
+      await setLive($, live => ({ phase: 'before', tool: e.tool, subject: sent, laps: live.laps }))
+      let answer
+      try {
+        answer = await next(e)
+      } catch (error) {
+        // The call broke on the way. If it had been let start, the question was still answered yes.
+        if (open.allowed) await recordOutcome($, id, 'ran').catch(() => {})
+        throw error
       }
+      // The call as it was checked or let through: a script may have rewritten what Claude sent.
+      const subject = open.subject ?? sent
+      const counted = open.allowed ? open.answered : answer?.deny === undefined && answer?.isError !== true
+      await setLive($, live => (counted ? { phase: 'after', tool: e.tool, subject, laps: live.laps + 1 } : { phase: 'before', tool: e.tool, subject, laps: live.laps, refused: true }))
+      try {
+        // History keeps your answer; the recorder keeps whether the call ran.
+        await recordOutcome($, id, open.allowed || counted ? 'ran' : 'refused')
+        if (!counted) await markStopped($, id)
+        await recordStepOutcome($, id, counted ? 'ran' : 'refused')
+      } catch {
+        // best effort
+      }
+      return answer
+    } finally {
+      // Forgotten only now, with the outcome written: a turn ending before this must not read the call as unanswered.
+      if (id) openCalls.delete(id)
     }
-    // A call that was blocked or refused did not run: it is not a lap, and the line says so.
-    // A tool that ran and failed did run, even when its error says "denied" or "refused".
-    const refused = ran?.deny !== undefined || (ran?.isError === true && !didStart)
-    await setLive($, live => (refused ? { phase: 'before', tool: e.tool, subject, laps: live.laps, refused: true } : { phase: 'after', tool: e.tool, subject, laps: live.laps + 1 }))
-    try {
-      await recordOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
-      await recordStepOutcome($, e.tool_use_id, refused ? 'refused' : 'ran')
-    } catch {
-      // best effort
-    }
-    return ran
   }).catch(($, e, next) => next(e)) // replays the call's own result if it already ran; never blocks
 
   // Asks that never reached a tool call by the end of the turn were refused.
@@ -2359,7 +2393,7 @@ export const register: Register = on => {
       const list = await read($, activityAtom)
       for (const r of list) {
         // Any loop's turn end comes through here (a helper agent's too), so a call still waiting for its answer is left alone.
-        if (r.decision === 'ask' && !r.outcome && r.id && r.tool === 'Bash' && !inFlight.has(r.id)) await recordOutcome($, r.id, 'refused')
+        if (r.decision === 'ask' && !r.outcome && r.id && r.tool === 'Bash' && !openCalls.has(r.id)) await recordOutcome($, r.id, 'refused')
       }
     } catch {
       // best effort

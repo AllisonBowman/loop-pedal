@@ -333,10 +333,13 @@ export function checksAlt(p: ChecksPicture): string {
 
 // --- Presets: where each one moves the dial -----------------------------------------
 
-/** `partial`: switched on, but some of its rules are no longer in the settings file. */
+/** `partial`: switched on, but some or all of its rules are no longer in the settings file. */
 export type PresetState = 'on' | 'off' | 'partial'
-/** Fixed words under each pin. Careful and Away sit 66px apart and can both be partial, so the word is short. */
-const PRESET_WORD: Record<PresetState, string> = { on: 'on', off: 'off', partial: 'partly on' }
+/**
+ * Fixed words under each pin. Careful and Away sit 66px apart and can both be partial, so the word is short.
+ * It is true whether a few of the rules are gone or every one, so it never says how much of the preset is left.
+ */
+const PRESET_WORD: Record<PresetState, string> = { on: 'on', off: 'off', partial: 'rules gone' }
 export type DialPicture = { careful: PresetState; away: PresetState; sprint: PresetState }
 
 export function dialSvg(p: DialPicture): string {
@@ -360,7 +363,7 @@ export function dialSvg(p: DialPicture): string {
   ]
   for (const [name, state, px, tone] of pins) {
     // Three looks, so a preset that lost rules never reads as fully on: a
-    // filled pin with a tick (on), a hollow red pin with a bar (partly on: rules missing), a hollow grey pin (off).
+    // filled pin with a tick (on), a hollow red pin with a bar (on, with rules gone from the file), a hollow grey pin (off).
     const isOn = state === 'on'
     const isPartial = state === 'partial'
     parts.push(`<line class="line ${isOn ? `${tone}-l` : isPartial ? 'no-l' : 'mute-l'}" x1="${px}" y1="${y - 26}" x2="${px}" y2="${y - 9}"/>`)
@@ -374,7 +377,7 @@ export function dialSvg(p: DialPicture): string {
 }
 
 export function dialAlt(p: DialPicture): string {
-  const word = (s: PresetState): string => (s === 'on' ? 'on' : s === 'partial' ? 'on, but some of its rules are missing' : 'off')
+  const word = (s: PresetState): string => (s === 'on' ? 'on' : s === 'partial' ? 'on, with rules gone from the file' : 'off')
   return `Presets on a scale from Claude asks more to asks less: Careful (${word(p.careful)}) and Away (${word(p.away)}) make Claude ask more; Sprint (${word(p.sprint)}) makes it ask less.`
 }
 

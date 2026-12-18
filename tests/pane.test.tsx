@@ -308,10 +308,10 @@ test('a profile whose rules were removed behind its back says so', async ($, on)
   })
   await ui.press({ key: 'refresh' })
   expect(await ui.find({ type: 'Text', text: /^◐ on, 1 rule missing$/ })).toBeDefined()
-  // The dial does not draw it as plainly on: its pin is hollow, with the fixed words "partly on".
+  // The dial does not draw it as plainly on: its pin is hollow, with the fixed words "rules gone".
   const dial = await ui.find({ type: 'Svg' })
-  expect(String(dial?.props.alt)).toMatch(/Away \(on, but some of its rules are missing\)/)
-  expect(String(dial?.props.source)).toContain('>partly on<')
+  expect(String(dial?.props.alt)).toMatch(/Away \(on, with rules gone from the file\)/)
+  expect(String(dial?.props.source)).toContain('>rules gone<')
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-lint' })
   expect(await ui.find({ type: 'Text', text: /Away is on, but 1 of its rules are gone/ })).toBeDefined()
   await ui.unmount()
@@ -683,6 +683,32 @@ test('every tab draws on every surface, with a script on every kind of event', a
   }
 })
 
+test('a "!" path in a blocking list is drawn as an exception, apart from what is refused', async ($, on) => {
+  const m = machine(on)
+  m.edit(LOCAL, () => ({
+    permissions: {
+      deny: ['Read(./secrets/**)', 'Read(!./secrets/public/**)'],
+      allow: ['Read(./secrets/public/**)'],
+    },
+  }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Both rules are counted, as the tiles count them; the second is named as an exception, as written, with what it does.
+  expect(await ui.find({ type: 'Text', text: /^✕ Refused if Claude tries to · 2$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^exception · 1$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Read\(!\.\/secrets\/public\/\*\*\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^→ takes the paths it matches back out of the relative path rules listed before it in the same file$/ })).toBeDefined()
+  // It is not in the list of what is refused, and it is not called a rule with no effect.
+  expect(await ui.find({ type: 'Text', text: /^exception$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /!\.\/secrets\/public.* · |· .*!\.\/secrets\/public/ })).toBeUndefined()
+  // Settings shows the rule as written, beside the same words.
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-board' })
+  expect(await ui.find({ type: 'Text', text: /^exception: takes the paths it matches back out of the relative path rules listed before it in the same file$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^ {2}Read\(!\.\/secrets\/public\/\*\*\)$/ })).toBeDefined()
+  await ui.press({ key: 'tab-loop' })
+  await ui.unmount()
+})
+
 test('a rule Claude Code never applies is shown as having no effect, and still counted', async ($, on) => {
   const m = machine(on)
   m.edit(LOCAL, () => ({
@@ -742,6 +768,12 @@ test('with every script switched off, no step says a script runs or can stop a t
   // The drawing counts the pedals that run: none.
   const desk = await $.ui.mount({ ...NARROW, surface: 'desktop' })
   expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/2 before the tool \(0 pedals\)/)
+  // So does the picture of how one action is decided: no script can stop it.
+  await desk.press({ key: 'tab-breadboard' })
+  const decide = (await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt)).find(a => a.startsWith('How one action is decided'))
+  expect(decide).toContain('scripts that run before a tool (0) can stop it')
+  expect(decide).not.toContain('(2) can stop it')
+  await desk.press({ key: 'tab-loop' })
   await desk.unmount()
 })
 
@@ -879,24 +911,156 @@ test('a script that stops a call before any rule is read leaves no lap and no Hi
 
 test('two calls at once: each line names its own call, not the one checked last', async ($, on) => {
   machine(on)
-  on('tool.check', () => ({ decision: 'allow', rule: 'Bash(*)' }))
-  let release = () => {}
-  const held = new Promise<void>(done => { release = done })
+  const gate = () => { let open = () => {}; const wait = new Promise<void>(done => { open = done }); return { wait, open } }
+  const [asked, answered, running, finished, checking, checked] = [gate(), gate(), gate(), gate(), gate(), gate()]
+  const cmd = (e: unknown) => (e as { command?: string }).command
+  // "sleep 5" is held inside a script before any rule is read; "npm publish" at the question, then inside the tool.
+  on('classic.PreToolUse', async (_$, e) => {
+    if ((e as { tool_input?: { command?: string } }).tool_input?.command === 'sleep 5' || cmd(e) === 'sleep 5') { checking.open(); await checked.wait }
+    return {} as never
+  })
+  on('tool.check', (_$, e) => (cmd((e as { input: unknown }).input) === 'npm publish' ? { decision: 'ask', reason: 'no rule allows it' } : { decision: 'allow', rule: 'Bash(*)' }))
+  on('classic.PermissionRequest', async () => { asked.open(); await answered.wait; return { decision: { behavior: 'allow' as const } } })
   on('tool.call', async (_$, e) => {
-    if ((e as { command?: string }).command === 'sleep 5') await held
+    if (cmd(e) === 'npm publish') { running.open(); await finished.wait }
     return { result: { stdout: 'ok' } }
   })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const slow = $.tool.call({ tool: 'Bash', command: 'sleep 5' })
-  await $.tool.call({ tool: 'Bash', command: 'git status' })
+  const line = async () => {
+    const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const alt = String((await desk.find({ type: 'Svg' }))?.props.alt)
+    await desk.unmount()
+    return alt
+  }
 
-  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  // The quick call was checked and finished while the slow one was still running.
-  expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/Bash git status finished · 1 tool so far this turn$/)
-  release()
-  await slow
-  expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/Bash sleep 5 finished · 2 tools so far this turn$/)
-  await desk.unmount()
+  // One call waits at the question.
+  const publish = $.tool.call({ tool: 'Bash', command: 'npm publish' })
+  await asked.wait
+  expect(await line()).toMatch(/Checking Bash npm publish · 0 tools so far this turn$/)
+  // Another is checked, runs and finishes meanwhile.
+  await $.tool.call({ tool: 'Bash', command: 'git status' })
+  expect(await line()).toMatch(/Bash git status finished · 1 tool so far this turn$/)
+  // The first is answered yes and starts: the line names it, not the call that was checked last.
+  answered.open()
+  await running.wait
+  expect(await line()).toMatch(/Running Bash npm publish · 1 tool so far this turn$/)
+  finished.open()
+  await publish
+  expect(await line()).toMatch(/Bash npm publish finished · 2 tools so far this turn$/)
+  // A third call names itself from the moment it begins, before any rule has been read.
+  const sleep = $.tool.call({ tool: 'Bash', command: 'sleep 5' })
+  await checking.wait
+  expect(await line()).toMatch(/Checking Bash sleep 5 · 2 tools so far this turn$/)
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await term.find({ type: 'Text', text: /^Checking Bash sleep 5 · 2 done$/ })).toBeDefined()
+  await term.unmount()
+  checked.open()
+  await sleep
+  expect(await line()).toMatch(/Bash sleep 5 finished · 3 tools so far this turn$/)
+})
+
+// One call from start to finish, in every way it can end. `line` is what the Loop tab says of it, `said` what History says you answered.
+const ENDINGS: { name: string; script?: 'stops' | 'rewrites'; check: 'allow' | 'ask' | 'deny'; answer?: 'yes' | 'no'; beneath?: 'refuses'; tool?: 'fails' | 'withheld'; line: RegExp; said?: 'yes' | 'no' }[] = [
+  { name: 'a rule allows it and the tool answers', check: 'allow', line: /Bash git push --force finished · 1 tool so far this turn$/ },
+  { name: 'a rule allows it and the tool fails', check: 'allow', tool: 'fails', line: /Bash git push --force finished · 1 tool so far this turn$/ },
+  { name: 'a rule blocks it', check: 'deny', line: /Bash git push --force was refused · 0 tools so far this turn$/ },
+  { name: 'a script stops it before any rule is read', script: 'stops', check: 'allow', line: /Bash git push --force was refused · 0 tools so far this turn$/ },
+  { name: 'you are asked and say no', check: 'ask', answer: 'no', line: /Bash git push --force was refused · 0 tools so far this turn$/, said: 'no' },
+  { name: 'you are asked and say yes', check: 'ask', answer: 'yes', line: /Bash git push --force finished · 1 tool so far this turn$/, said: 'yes' },
+  { name: 'you say yes and the tool fails', check: 'ask', answer: 'yes', tool: 'fails', line: /Bash git push --force finished · 1 tool so far this turn$/, said: 'yes' },
+  { name: 'a rule allows it, then another plugin refuses the run', check: 'allow', beneath: 'refuses', line: /Bash git push --force was refused · 0 tools so far this turn$/ },
+  { name: 'you say yes, then another plugin refuses the run', check: 'ask', answer: 'yes', beneath: 'refuses', line: /Bash git push --force was refused · 0 tools so far this turn$/, said: 'yes' },
+  { name: 'you say yes and the answer comes back withheld', check: 'ask', answer: 'yes', tool: 'withheld', line: /Bash git push --force was refused · 0 tools so far this turn$/, said: 'yes' },
+  // A script rewrote the command: every line names the command that was checked and let through, not the one Claude sent.
+  { name: 'a script rewrites it and it runs', script: 'rewrites', check: 'allow', line: /Bash git push --force-with-lease finished · 1 tool so far this turn$/ },
+  { name: 'a script rewrites it and you say no', script: 'rewrites', check: 'ask', answer: 'no', line: /Bash git push --force-with-lease was refused · 0 tools so far this turn$/, said: 'no' },
+  { name: 'a script rewrites it and a rule blocks it', script: 'rewrites', check: 'deny', line: /Bash git push --force-with-lease was refused · 0 tools so far this turn$/ },
+]
+for (const c of ENDINGS) {
+  test(`one call, start to finish: ${c.name}`, async ($, on) => {
+    machine(on)
+    let reached = 0
+    if (c.script === 'stops') on('classic.PreToolUse', () => ({ deny: 'No force pushes on this repo.' }) as never)
+    if (c.script === 'rewrites') on('classic.PreToolUse', () => ({ updatedInput: { command: 'git push --force-with-lease' } }) as never)
+    on('tool.check', () => (c.check === 'allow' ? { decision: 'allow', rule: 'Bash(*)' } : c.check === 'deny' ? { decision: 'deny', rule: 'Bash(git push *)' } : { decision: 'ask', reason: 'no rule allows it' }))
+    if (c.answer) on('classic.PermissionRequest', () => ({ decision: c.answer === 'yes' ? { behavior: 'allow' as const } : { behavior: 'deny' as const, message: 'ok' } }))
+    if (c.beneath === 'refuses') on('tool.run', () => ({ deny: 'not while the build is red' }))
+    on('tool.call', () => {
+      reached += 1
+      if (c.tool === 'fails') return { result: 'Error: EACCES', text: 'remote: permission denied, the push was refused', isError: true } as never
+      if (c.tool === 'withheld') return { deny: 'withheld: the output held a secret' }
+      return { result: { stdout: 'ok' } }
+    })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+    await $.tool.call({ tool: 'Bash', command: 'git push --force' })
+
+    const ran = /finished/.test(c.line.source)
+    // The tool is reached exactly when nothing stopped the call on the way.
+    expect(reached).toBe(c.script === 'stops' || c.check === 'deny' || c.answer === 'no' || c.beneath === 'refuses' ? 0 : 1)
+    const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const loop = await desk.find({ type: 'Svg' })
+    expect(String(loop?.props.alt)).toMatch(c.line)
+    // A lap and a "last action" for a call that ran, and for no other.
+    expect(String(loop?.props.source).includes('last:')).toBe(ran)
+    await desk.press({ key: 'tab-breadboard' }); await desk.press({ key: 'tab-activity' })
+    // History keeps your answer, and says when a call that was let through came back refused all the same.
+    const after = c.beneath === 'refuses' || c.tool === 'withheld'
+    if (c.said) expect(await desk.find({ type: 'Text', text: new RegExp(`^ {3}no rule allows it · you said ${c.said}${after ? ' · then refused' : ''}$`) })).toBeDefined()
+    expect(await desk.find({ type: 'Text', text: new RegExp(`you said ${c.said === 'yes' ? 'no' : 'yes'}`) })).toBeUndefined()
+    expect((await desk.findAll({ type: 'Text', text: / · then refused$/ })).length).toBe(after ? 1 : 0)
+    // What ran, by kind of action, is drawn exactly when the call ran.
+    expect((await desk.find({ type: 'Text', text: /^What ran, by kind of action$/ })) !== undefined).toBe(ran)
+    await desk.press({ key: 'tab-loop' })
+    await desk.unmount()
+  })
+}
+
+test('a yes you gave is counted as a yes even when the answer is withheld afterwards', async ($, on) => {
+  machine(on)
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ deny: 'withheld: the output held a secret' }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: `npm test -- --run ${i}` })
+
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-activity' })
+  expect((await term.findAll({ type: 'Text', text: /^ {3}no rule allows it · you said yes · then refused$/ })).length).toBe(3)
+  expect(await term.find({ type: 'Text', text: /you said no/ })).toBeUndefined()
+  // Three yeses and no refusal of yours: it becomes a suggestion.
+  await term.press({ key: 'refresh' })
+  expect(await term.find({ type: 'Text', text: /npm test — you said yes 3×/ })).toBeDefined()
+  await term.press({ key: 'tab-loop' })
+  await term.unmount()
+})
+
+test("a helper agent's turn ending just after an approved call returns does not turn your yes into a no", async ($, on) => {
+  machine(on)
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  on('turn.complete', (_$, e) => ({ text: (e as { answer: string }).answer }))
+  // The helper's turn ends in the gap between the tool answering and the outcome being written.
+  let ends = 0
+  on('state.set', async (_$, e, next) => {
+    const set = e as { key?: string; value?: { phase?: string } }
+    if (set.key === 'live' && set.value?.phase === 'after') {
+      ends += 1
+      await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 'helper-turn', agentId: 'helper', reason: 'answer' } as never)
+    }
+    return next(e)
+  })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: `npm test -- --run ${i}` })
+
+  expect(ends).toBeGreaterThan(0)
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-activity' })
+  expect((await term.findAll({ type: 'Text', text: /^ {3}no rule allows it · you said yes$/ })).length).toBe(3)
+  expect(await term.find({ type: 'Text', text: /you said no/ })).toBeUndefined()
+  expect(await term.find({ type: 'Text', text: /^Run 3$/ })).toBeDefined()
+  await term.press({ key: 'tab-loop' })
+  await term.unmount()
 })
 
 test("a helper agent's turn ending leaves a call that is still waiting for your answer alone", async ($, on) => {
@@ -942,7 +1106,7 @@ test('History lists the calls oldest first, in the order they were decided', asy
   expect(alts[0]).toBe('This session: 1 tool call ran without asking, 0 asked you first, 1 blocked. The last 2 calls, oldest first: blocked, not asked.')
   expect(alts[1]).toBe('Actions that ran this session, by class: Run 1.')
   // The list under the picture is newest first, and says so by its marks.
-  expect((await desk.findAll({ type: 'Text', text: /^(✓ Ran|✕ Blocked)$/ })).map(t => t.text)).toEqual(['✓ Ran', '✕ Blocked'])
+  expect((await desk.findAll({ type: 'Text', text: /^(✓ Not asked|✕ Blocked)$/ })).map(t => t.text)).toEqual(['✓ Not asked', '✕ Blocked'])
   await desk.press({ key: 'tab-loop' })
   await desk.unmount()
 })
@@ -964,20 +1128,34 @@ test("disableAllHooks in your own file leaves your organisation's scripts runnin
   await term.press({ key: 'tab-breadboard' })
   expect(await term.find({ type: 'Text', text: /^Scripts that run before a tool \(hooks\) · 1$/ })).toBeDefined()
   await term.press({ key: 'tab-lint' })
-  expect(await term.find({ type: 'Text', text: /so none of the 3 hooks on this board run \(managed hooks excepted\)\./ })).toBeDefined()
+  // To check counts the two it stops, names the one that still runs, and does not say "all".
+  expect(await term.find({ type: 'Text', text: /^Hooks are switched off, except your organisation's$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /so none of the 2 hooks outside the managed file run\. The 1 in the managed file still runs\.$/ })).toBeDefined()
+  expect(await term.find({ type: 'Text', text: /All hooks are switched off/ })).toBeUndefined()
+  await term.press({ key: 'tab-loop' })
+  await term.unmount()
+  // The picture of how one action is decided counts the one script that can still stop it.
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await desk.press({ key: 'tab-breadboard' })
+  expect((await desk.findAll({ type: 'Svg' })).map(x => String(x.props.alt)).find(a => a.startsWith('How one action is decided'))).toContain('scripts that run before a tool (1) can stop it')
+  await desk.press({ key: 'tab-loop' })
+  await desk.unmount()
 
-  // Set in the organisation's own file, it stops theirs too, and the finding no longer says theirs are excepted.
+  // Set in the organisation's own file, it stops theirs too, and the finding says all three are off.
   policy.disableAllHooks = true
   m.edit(LOCAL, () => ({}))
-  await term.press({ key: 'refresh' })
-  expect(await term.find({ type: 'Text', text: /so none of the 3 hooks on this board run\.$/ })).toBeDefined()
-  expect(await term.find({ type: 'Text', text: /managed hooks excepted/ })).toBeUndefined()
-  await term.press({ key: 'tab-breadboard' }); await term.press({ key: 'tab-loop' })
-  await term.press({ key: 'help' })
-  expect((await term.findAll({ type: 'Text', text: /^Never runs: all scripts are switched off \(disableAllHooks\)$/ })).length).toBe(3)
-  expect(await term.find({ type: 'Text', text: /It can stop it/ })).toBeUndefined()
-  await term.press({ key: 'help' })
-  await term.unmount()
+  const again = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  await again.press({ key: 'refresh' })
+  await again.press({ key: 'tab-breadboard' }); await again.press({ key: 'tab-lint' })
+  expect(await again.find({ type: 'Text', text: /^All hooks are switched off$/ })).toBeDefined()
+  expect(await again.find({ type: 'Text', text: /so none of the 3 hooks on this board run\.$/ })).toBeDefined()
+  expect(await again.find({ type: 'Text', text: /managed file still/ })).toBeUndefined()
+  await again.press({ key: 'tab-breadboard' }); await again.press({ key: 'tab-loop' })
+  await again.press({ key: 'help' })
+  expect((await again.findAll({ type: 'Text', text: /^Never runs: all scripts are switched off \(disableAllHooks\)$/ })).length).toBe(3)
+  expect(await again.find({ type: 'Text', text: /It can stop it/ })).toBeUndefined()
+  await again.press({ key: 'help' })
+  await again.unmount()
 })
 
 test("a preset's ask-first rules say they are refused, not asked, when your files start in Don't ask mode", async ($, on) => {
@@ -1187,7 +1365,7 @@ test('record a loop, keep a pedal, save it, play it (asking first, naming the co
   expect(await ui.find({ type: 'Text', text: /^▶ playing here$/ })).toBeDefined()
   // The drawing marks the step that holds the loop's pedal, and its words say so.
   const playingPic = await ui.find({ type: 'Svg' })
-  expect(String(playingPic?.props.source)).toContain('<circle class="dot"')
+  expect(String(playingPic?.props.source).split('<circle class="dot"').length - 1).toBe(1)
   expect(String(playingPic?.props.alt)).toContain('4 after the tool (1 pedal, from a playing loop)')
 
   // Stop takes out only what it wrote, in one press.

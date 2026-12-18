@@ -64,12 +64,24 @@ describe('a rule in plain words', () => {
     expect(say('Edit(//etc/**)')).toBe('edit anything under /etc')
   })
 
-  test('a path that climbs out of the project is shown as written, with no place named', () => {
-    expect(say('Read(../**)')).toBe('read anything under ..')
-    expect(say('Edit(../other/**)')).toBe('edit anything under ../other')
-    expect(say('Read(../notes.txt)')).toBe('read ../notes.txt')
-    expect(say('Read(..)')).toBe('read ..')
-    expect(say('Read(../*.pem)')).toBe('read files matching ../*.pem')
+  test('a path with ".." in it is shown exactly as written, with no place named', () => {
+    // Claude Code's pages do not say what ".." does in a pattern, so none of these says where it ends up.
+    expect(say('Read(../**)')).toBe('read paths matching ../**')
+    expect(say('Edit(../other/**)')).toBe('edit paths matching ../other/**')
+    expect(say('Read(../notes.txt)')).toBe('read paths matching ../notes.txt')
+    expect(say('Read(..)')).toBe('read paths matching ..')
+    // The ".." need not come first, and the pattern keeps the prefix it was written with.
+    expect(say('Read(a/../../b.txt)', 'project')).toBe('read paths matching a/../../b.txt')
+    expect(say('Read(src/../../other/**)', 'project')).toBe('read paths matching src/../../other/**')
+    for (const source of ['user', 'project', 'policy', 'flag'] as const) expect(say('Read(/../x/**)', source)).toBe('read paths matching /../x/**')
+    expect(say('Edit(/../../etc/hosts)', 'policy')).toBe('edit paths matching /../../etc/hosts')
+    expect(say('Read(~/../x)')).toBe('read paths matching ~/../x')
+    expect(say('Read(//tmp/../etc/**)')).toBe('read paths matching //tmp/../etc/**')
+    // So a single slash and no slash never read the same.
+    expect(say('Read(/../x)', 'user')).not.toBe(say('Read(../x)', 'project'))
+    // Two dots inside a name are not a step up.
+    expect(say('Read(notes..txt)')).toBe('read any file named notes..txt in this project')
+    expect(say('Read(a/b..c/**)')).toBe('read anything under a/b..c in this project')
   })
 
   test('a path with one leading slash in a launch flag or managed file starts beside that file', () => {
@@ -77,9 +89,17 @@ describe('a rule in plain words', () => {
     expect(say('Read(/x/**)', 'policy')).toBe('read anything under x beside its settings file')
   })
 
-  test('only a pattern made of wildcards is every command', () => {
-    expect(say('Bash(* *)')).toBe('run any command at all')
-    expect(say('Bash(:*)')).toBe('run any command at all')
+  test('only the bare tool and a lone "*" are every command', () => {
+    expect(say('Bash')).toBe('run any command at all')
+    expect(say('Bash(*)')).toBe('run any command at all')
+    expect(say('PowerShell(*)')).toBe('run any command at all')
+    // "* *" needs a space in the command, so it is not every command. Neither is any pattern the pages give no meaning.
+    expect(say('Bash(* *)')).toBe('run commands matching * *')
+    expect(say('Bash(* * *)')).toBe('run commands matching * * *')
+    expect(say('Bash(**)')).toBe('run commands matching **')
+    expect(say('Bash(:*)')).toBe('run commands matching :*')
+    expect(say('Bash( *)')).toBe('run commands matching *')
+    expect(say('Bash()')).toBe('use whatever matches Bash()')
     // ":" is a command of its own (the shell's do-nothing).
     expect(say('Bash(:)')).toBe('run :')
     expect(say('Bash(: *)')).toBe('run : …')
@@ -91,12 +111,13 @@ describe('a rule in plain words', () => {
     expect(say('LSP')).toBe('use the LSP tool')
     expect(say('NotebookEdit')).toBe('use the NotebookEdit tool')
     expect(say('Write')).toBe('use the Write tool')
-    // Tool(*) is the whole tool. It is given a place only where Claude Code's pages give one: an allow rule on Write or NotebookEdit.
-    expect(say('Write(*)')).toBe('use the Write tool')
-    expect(say('Write(*)', 'project', 'deny')).toBe('use the Write tool')
+    // Tool(*) is given a reading only where Claude Code's pages give one: an allow rule on Write or NotebookEdit.
     expect(say('Write(*)', 'project', 'allow')).toBe('use the Write tool in this project')
     expect(say('NotebookEdit(*)', 'project', 'allow')).toBe('use the NotebookEdit tool in this project')
-    for (const tool of ['Grep', 'Glob', 'MultiEdit']) expect(say(`${tool}(*)`, 'project', 'allow')).toBe(`use the ${tool} tool`)
+    // Anywhere else it is shown as written, not as the whole tool.
+    expect(say('Write(*)')).toBe('use whatever matches Write(*)')
+    for (const list of ['deny', 'ask'] as const) for (const tool of ['Write', 'NotebookEdit']) expect(say(`${tool}(*)`, 'project', list)).toBe(`use whatever matches ${tool}(*)`)
+    for (const list of ['allow', 'ask', 'deny'] as const) for (const tool of ['Grep', 'Glob', 'MultiEdit']) expect(say(`${tool}(*)`, 'project', list)).toBe(`use whatever matches ${tool}(*)`)
     expect(say('Task(Explore)')).toBe('start the Explore helper agent')
     expect(say('Agent')).toBe('start any helper agent')
     expect(say('Grep')).toBe('use the Grep tool')
@@ -142,8 +163,10 @@ describe('a rule in plain words', () => {
 
   test('a rule that lets any command through never loses its warning', () => {
     for (const name of ['sudo', 'env', 'bash', 'python']) expect(explainRule(`Bash(${name} *)`).why).toBe(`any ${name} command: it can run anything`)
-    // Nothing on Claude Code's pages says how far a bare Edit rule reaches, so no reach is claimed.
-    expect(explainRule('Edit').why).toBe('')
+    // A bare tool name pre-approves paths outside the working directories too; Edit(*) does not.
+    for (const tool of ['Edit', 'Write', 'NotebookEdit']) expect(explainRule(tool, 'project', 'allow').why).toBe('edit files anywhere, not just the project')
+    expect(explainRule('Edit(*)', 'project', 'allow').why).toBe('')
+    expect(say('Edit(*)', 'project', 'allow')).toBe('edit anything in this project')
     expect(explainRule('Read').why).toBe('read any file, secrets included')
   })
 })
@@ -251,6 +274,60 @@ describe('rules grouped by what they cause', () => {
     expect(groupsOf([{ list: 'ask', rule: 'Edit(/docs/**)' }, { list: 'allow', rule: 'Edit(/docs/**)', source: 'project' }])[1]).toBe('allow no effect: Edit(/docs/**)')
     // Two slashes are the disk wherever the rule sits.
     expect(groupsOf([{ list: 'deny', rule: 'Read(//etc/**)', source: 'user' }, { list: 'allow', rule: 'Read(//etc/**)', source: 'project' }])[1]).toBe('allow no effect: Read(//etc/**)')
+    // A file named at launch starts in its own folder: not the project's, and not the managed file's.
+    expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'flag' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'project' }])).toEqual(['deny read: anything under secrets beside its settings file', 'allow read: anything under secrets in this project'])
+    expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'flag' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'policy' }])[1]).toBe('allow read: anything under secrets beside its settings file')
+    expect(groupsOf([{ list: 'deny', rule: 'Read(/secrets/**)', source: 'flag' }, { list: 'allow', rule: 'Read(/secrets/**)', source: 'flag' }])[1]).toBe('allow no effect: Read(/secrets/**)')
+  })
+
+  test('a pattern that is not certain to be every command never beats another rule', () => {
+    // "* *" needs a space, so ls and pwd are not matched by it and stay allowed.
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(* *)' }, { list: 'allow', rule: 'Bash(ls)' }, { list: 'allow', rule: 'Bash(pwd)' }, { list: 'allow', rule: 'Bash(git status)' }])).toEqual(['deny run: commands matching * *', 'allow run: ls · pwd · git status'])
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(* * *)' }, { list: 'ask', rule: 'Bash(ls)' }, { list: 'allow', rule: 'Bash(git status)' }])).toEqual(['deny run: commands matching * * *', 'ask run: ls', 'allow run: git status'])
+    // A pattern the pages give no meaning is shown as written on its own row, and the allow beside it stands.
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(:*)' }, { list: 'allow', rule: 'Bash(npm test *)' }])).toEqual(['deny run: commands matching :*', 'allow run: npm test …'])
+    expect(groupsOf([{ list: 'deny', rule: 'Bash()' }, { list: 'allow', rule: 'Bash(npm test *)' }])).toEqual(['deny use: whatever matches Bash()', 'allow run: npm test …'])
+    expect(groupsOf([{ list: 'deny', rule: 'Write(*)' }, { list: 'allow', rule: 'Write' }])).toEqual(['deny use: whatever matches Write(*)', 'allow use: the Write tool'])
+    expect(groupsOf([{ list: 'ask', rule: 'NotebookEdit(*)' }, { list: 'allow', rule: 'NotebookEdit' }])).toEqual(['ask use: whatever matches NotebookEdit(*)', 'allow use: the NotebookEdit tool'])
+    // No row says "any command at all" unless it also beats every command rule under it.
+    for (const rule of ['Bash', 'Bash(*)']) expect(groupsOf([{ list: 'deny', rule }, { list: 'allow', rule: 'Bash(ls)' }])).toEqual(['deny run: any command at all', 'allow no effect: Bash(ls)'])
+    // The same text is still the same rule, whatever it matches.
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(:*)' }, { list: 'allow', rule: 'Bash(:*)' }])[1]).toBe('allow no effect: Bash(:*)')
+    // Two such patterns that are written differently are not said to hold one another.
+    expect(groupsOf([{ list: 'deny', rule: 'Bash(:*)' }, { list: 'allow', rule: 'Bash()' }])).toEqual(['deny run: commands matching :*', 'allow use: whatever matches Bash()'])
+    // Such a pattern is not ranked as the widest rule either.
+    expect(groupEffects(['Bash(git push *)', 'Bash(:*)', 'Bash(* *)', 'Bash'].map(rule => ({ list: 'deny' as const, rule })))[0]?.targets[0]).toBe('any command at all')
+  })
+
+  test('a "!" path in a blocking or ask-first list is an exception, not something refused', () => {
+    const e = explainRule('Read(!sample.env)', 'project', 'deny')
+    expect(e.carve).toBe('takes the paths it matches back out of the relative path rules listed before it in the same file')
+    expect(e.target).toBe('Read(!sample.env)')
+    expect(explainRule('Edit(!sample.env)', 'project', 'ask').carve).toBeDefined()
+    // Nothing is said of one in an allow list, or on a tool that has no path rules.
+    expect(explainRule('Read(!sample.env)', 'project', 'allow').carve).toBeUndefined()
+    expect(say('Read(!sample.env)', 'project', 'allow')).toBe('use whatever matches Read(!sample.env)')
+    expect(explainRule('Bash(!x)', 'project', 'deny').carve).toBeUndefined()
+
+    const rules = [
+      { list: 'deny' as const, rule: 'Edit(*.env)', source: 'project' as const },
+      { list: 'deny' as const, rule: 'Edit(!sample.env)', source: 'project' as const },
+      { list: 'allow' as const, rule: 'Edit(*.env)', source: 'project' as const },
+    ]
+    const groups = groupEffects(rules)
+    // The exception has a row of its own, is still counted in its list, and the allow it reopens is live.
+    expect(groups.map(g => `${g.list} ${g.verb} ${g.count}: ${g.targets.join(' · ')}`)).toEqual(['deny edit 1: any file matching *.env in this project', 'deny exception 1: Edit(!sample.env)', 'allow edit 1: any file matching *.env in this project'])
+    expect(groups[1]?.carve).toBe(true)
+    expect(groups[1]?.whys).toEqual(['takes the paths it matches back out of the relative path rules listed before it in the same file'])
+    expect(groups.some(g => g.targets.some(t => /named !sample/.test(t)))).toBe(false)
+    // Listed before the rule, in another file, or against a path that names the disk, it takes nothing out: the allow is beaten.
+    expect(groupsOf([rules[1]!, rules[0]!, rules[2]!]).at(-1)).toBe('allow no effect: Edit(*.env)')
+    expect(groupsOf([rules[0]!, { ...rules[1]!, source: 'local' }, rules[2]!]).at(-1)).toBe('allow no effect: Edit(*.env)')
+    expect(groupsOf([{ list: 'deny', rule: 'Read(~/notes/**)', source: 'user' }, { list: 'deny', rule: 'Read(!~/notes/public/**)', source: 'user' }, { list: 'allow', rule: 'Read(~/notes/**)', source: 'user' }]).at(-1)).toBe('allow no effect: Read(~/notes/**)')
+    // An exception in the ask-first list stays an exception when a blocking rule takes in the whole tool: it is never called beaten.
+    expect(groupsOf([{ list: 'deny', rule: 'Read' }, { list: 'ask', rule: 'Read(notes/**)' }, { list: 'ask', rule: 'Read(!notes/public/**)' }])).toEqual(['deny read: any file', 'ask exception: Read(!notes/public/**)', 'ask no effect: Read(notes/**)'])
+    // The whole tool is not a path rule, so an exception does not reopen anything under it.
+    expect(groupsOf([{ list: 'deny', rule: 'Read' }, { list: 'deny', rule: 'Read(!sample.env)' }, { list: 'allow', rule: 'Read(sample.env)' }]).at(-1)).toBe('allow no effect: Read(sample.env)')
   })
 
   test('blocked is read before ask first, and ask first before allowed', () => {
@@ -273,6 +350,11 @@ describe('rules grouped by what they cause', () => {
     expect(first(['Monitor', 'CronCreate', 'TaskStop', 'EnterWorktree', '*'])).toMatch(/^any tool at all · /)
     expect(first(['Read(.env)', 'Read(a/.env)', 'Read(b/.env)', 'Read(c/.env)', 'Read(//**)', 'Read(~/**)'])).toMatch(/^anything on this computer · anything in your home folder · /)
     expect(first(['Edit(a.txt)', 'Edit(b.txt)', 'Edit(c.txt)', 'Edit(d.txt)', 'Edit(*)', 'Edit(//**)'])).toMatch(/^anything on this computer · anything in this project · /)
+    // "~" is your home folder only alone or before a slash: "~*" is a file name, and ranks below the whole project.
+    expect(first(['Read(~*)', 'Read(~**)', 'Read(~*/*)', 'Read(~**/*)', 'Read(*)'])).toMatch(/^anything in this project · any file matching ~\* in this project · /)
+    expect(first(['Read(a)', 'Read(b)', 'Read(c)', 'Read(d)', 'Read(~)'])).toMatch(/^anything in your home folder · /)
+    // The whole project comes before narrower rules, however risky those are.
+    expect(first(['Edit(.claude/**)', 'Edit(.git/**)', 'Edit(~/.zshrc)', 'Edit(.husky/**)', 'Edit(*)'])).toMatch(/^anything in this project · /)
   })
 
   test('the widest rule comes first, so a short row never hides it', () => {
