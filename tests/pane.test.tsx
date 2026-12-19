@@ -183,6 +183,11 @@ test('the activity log shows what decided each call, and repeated approvals beco
   expect(await ui.find({ type: 'Text', text: /^ {3}no rule allows it · you said yes$/ })).toBeDefined()
   await ui.press({ key: 'refresh' })
   expect(await ui.find({ type: 'Text', text: /npm test — you said yes 3×/ })).toBeDefined()
+  // The Sprint card shows the rule it would allow, as written, before any press and without ? Explain.
+  await ui.press({ key: 'tab-profiles' })
+  expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^allow Bash\(npm test \*\)$/ })).toBeDefined()
+  await ui.press({ key: 'tab-activity' })
 
   await ui.press({ key: 'allow-npm test' })
   expect(m.has(LOCAL)).toBe(false) // loosening waits for Confirm
@@ -560,6 +565,9 @@ test('every goal on Start opens the tab that does it, and every tab draws in a n
   expect(await term.find({ type: 'Text', text: /^■ 2 risky$/ })).toBeDefined()
   await term.press({ key: 'tab-profiles' })
   expect(await term.find({ type: 'Text', text: /^○ Careful$/ })).toBeDefined()
+  // The terminal card shows its rules as written too, without ? Explain.
+  expect(await term.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeUndefined()
+  expect((await term.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).length).toBe(2)
   await term.press({ key: 'tab-mechanic' })
   await term.press({ key: 'tab-loop' })
   expect(await term.find({ type: 'Text', text: /^You send a message$/ })).toBeDefined()
@@ -585,16 +593,41 @@ test('Presets says when to use each one and what it changes, with the exact rule
   expect((await ui.findAll({ type: 'Text', text: /^· Some shell commands can still reach files these rules cover\.$/ })).length).toBe(2)
   expect((await ui.findAll({ type: 'Text', text: /^· A command rule matches the command as written: the same act written another way gets through\.$/ })).length).toBe(2)
   expect(await ui.find({ type: 'Text', text: /^Ask before anything that reaches the network/ })).toBeDefined()
+  // Careful and Away write on one press, so each card shows its rules as written before that press, with ? Explain off.
+  expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeUndefined()
+  expect((await ui.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).length).toBe(2)
+  expect(await ui.find({ type: 'Text', text: /^What it changes:/ })).toBeUndefined()
   await ui.press({ key: 'on-careful' })
   expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).toMatch(/Careful \(on\) and Away \(off\)/)
+  // Still there once a preset is on.
+  expect((await ui.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).length).toBe(2)
   await ui.press({ key: 'help' })
   expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeDefined()
-  // The exact rule text is one press away.
+  // ? Explain adds the longer sentences; the rule text stays.
   expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Claude asks you less often\. It allows only commands you already approved/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^What it changes: Adds \d+ ask-first rules and \d+ blocking rules to this project's private settings file/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
+  // One rule line per card, not a second copy.
+  expect((await ui.findAll({ type: 'Text', text: /block Read\(\*\*\/\.env\) · / })).length).toBe(2)
   await ui.unmount()
+})
+
+test('each preset card shows its first rules as written on every surface, without ? Explain', async ($, on) => {
+  machine(on)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    // Wide enough for the whole line.
+    const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 120 }, surface })
+    await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' })
+    expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeUndefined()
+    // Six rules as written, blocking rules first, then how many are left: Careful has 45 rules, Away 48.
+    expect(await ui.find({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · block Read\(\*\*\/\.env\.\*\) · block Read\(~\/\.ssh\/\*\*\) · block Read\(~\/\.aws\/\*\*\) · block Read\(~\/\.config\/gh\/\*\*\) · block Read\(~\/\.netrc\) · \+39 more$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · .* · block Read\(~\/\.netrc\) · \+42 more$/ })).toBeDefined()
+    // Sprint has nothing to add yet, so its card has no rule line.
+    expect(await ui.find({ type: 'Text', text: /^allow / })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^Nothing to add yet$/ })).toBeDefined()
+    await ui.unmount()
+  }
 })
 
 test('History explains itself before anything has happened', async ($, on) => {

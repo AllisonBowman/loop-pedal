@@ -1012,7 +1012,8 @@ async function markStopped($: $T, id: string): Promise<void> {
 // - Plain names first, with the real term once in brackets ("Blocked (deny)"),
 //   because that is the word you will meet in the files.
 // - The Settings tab shows every rule and command exactly as written; the
-//   other tabs say in plain words what they cause.
+//   other tabs say in plain words what they cause. Presets and History also
+//   show rules as written.
 // - Colours are Claude Code's own theme keys (claude, success, warning,
 //   error, suggestion), so the board looks like part of the app in the
 //   terminal and in the Desktop app.
@@ -2157,7 +2158,8 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
             )}
             <Text dimColor>{profile.summary}</Text>
             {preview.length ? Effects(els, `fx-${profile.id}`, [...(patch.deny ?? []).map(rule => ({ list: 'deny' as const, rule, source: 'local' as const })), ...(patch.ask ?? []).map(rule => ({ list: 'ask' as const, rule, source: 'local' as const })), ...(patch.allow ?? []).map(rule => ({ list: 'allow' as const, rule, source: 'local' as const }))], help ? 12 : 4, 0, { mode: startingMode(snap.layers as Layer[]).mode }) : null}
-            {help && preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
+            {/* Shown with ? Explain off too: Careful and Away write on one press, so the first of their rules as written are on the card before it. */}
+            {preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
             <Box flexDirection="row" gap={1}>
               {on ? (
                 <Button key={`off-${profile.id}`} label={`Turn ${profile.name} off`} onPress={() => removeProfile($, profile.id, false)} />
