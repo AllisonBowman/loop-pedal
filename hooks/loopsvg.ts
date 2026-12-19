@@ -5,6 +5,9 @@
 // file names and loop names never do, so nothing a hook or a settings file
 // says can change the drawing or reach inside it.
 
+import { ACT_INFO, STEP_CLASS, STEP_INFO } from './ontology'
+import type { ActClass } from './ontology'
+
 export type PictureBeat = 'start' | 'prompt' | 'before' | 'tool' | 'after' | 'finish'
 
 export type LoopPicture = {
@@ -16,6 +19,8 @@ export type LoopPicture = {
   looped: Partial<Record<PictureBeat, boolean>>
   /** Tools Claude has used so far this turn. */
   laps: number
+  /** The class of the tool Claude last used, if any: named on the Act step. */
+  act?: ActClass | null
 }
 
 const W = 340
@@ -39,6 +44,10 @@ const STYLE = `
 .now .t,.now .s{fill:#1f1e1d}
 .glow{fill:none;stroke:#d97757;stroke-width:5;opacity:.35}
 .dot{fill:#d97757}
+.chip{fill:#f0eee6;stroke:#d9d6cc}
+.c{fill:#6b6961;font:600 9px system-ui,-apple-system,'Segoe UI',sans-serif;letter-spacing:.3px}
+.now .chip{fill:#1f1e1d;stroke:#1f1e1d}
+.now .c{fill:#faf9f5}
 .now .dot{fill:#1f1e1d}
 @media (prefers-color-scheme: dark){
 .panel{fill:#262624;stroke:#3d3d3a}
@@ -48,12 +57,17 @@ const STYLE = `
 .hub{fill:#1f1e1d}
 .t,.big{fill:#faf9f5}
 .s{fill:#a6a39b}
+.chip{fill:#3d3d3a;stroke:#4a4945}
+.c{fill:#c2c0b6}
 }`
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
+/** A count as the drawing and its words both read it: a whole number, never below zero. */
+const whole = (n: number | undefined): number => Math.max(0, Math.floor(Number.isFinite(n) ? (n as number) : 0))
+
 function countLine(p: LoopPicture, beat: PictureBeat): string {
-  const n = p.counts[beat] ?? 0
+  const n = whole(p.counts[beat])
   return n ? plural(n, 'pedal') : 'no pedals'
 }
 
@@ -70,8 +84,16 @@ function box(p: LoopPicture, beat: PictureBeat, cx: number, cy: number, w: numbe
     `<text class="t" x="${cx}" y="${cy - 3}" text-anchor="middle">${title}</text>`,
     `<text class="s" x="${cx}" y="${cy + 13}" text-anchor="middle">${sub}</text>`,
     dot,
+    chip(beat, x + 8, y),
     '</g>',
   ].join('')
+}
+
+/** The step's class, as a small tag sitting on the box's top edge. */
+function chip(beat: PictureBeat, x: number, y: number): string {
+  const name = STEP_INFO[STEP_CLASS[beat]].name.toUpperCase()
+  const w = name.length * 6 + 10
+  return `<rect class="chip" x="${x}" y="${y - 7}" width="${w}" height="14" rx="7"/><text class="c" x="${x + w / 2}" y="${y + 3.5}" text-anchor="middle">${name}</text>`
 }
 
 /** A straight arrow pointing down, from y1 to y2 at x. */
@@ -97,10 +119,10 @@ function ringHead(cy: number, deg: number): string {
 
 /** The SVG document for the loop, sized 340 wide; it scales to the space it is given. */
 export function loopSvg(p: LoopPicture): string {
-  const laps = Math.max(0, Math.floor(Number.isFinite(p.laps) ? p.laps : 0))
+  const laps = whole(p.laps)
   const parts: string[] = []
   let y = 14
-  const showStart = (p.counts.start ?? 0) > 0
+  const showStart = whole(p.counts.start) > 0
   if (showStart) {
     parts.push(box(p, 'start', CX, y + NODE_H / 2, PILL_W, '0 When a session starts', countLine(p, 'start')))
     parts.push(down(CX, y + NODE_H, y + NODE_H + 18))
@@ -128,7 +150,7 @@ export function loopSvg(p: LoopPicture): string {
     parts.push(`<text class="s" x="${CX}" y="${cy + 10}" text-anchor="middle">each tool</text>`)
   }
   parts.push(box(p, 'before', CX, cy - R, NODE_W, '2 Before tool', countLine(p, 'before')))
-  parts.push(box(p, 'tool', n3.x, n3.y, NODE_W, '3 Tool runs', 'the tool itself'))
+  parts.push(box(p, 'tool', n3.x, n3.y, NODE_W, '3 Tool runs', p.act && Object.hasOwn(ACT_INFO, p.act) ? `last: ${ACT_INFO[p.act].name}` : 'the tool itself'))
   parts.push(box(p, 'after', n4.x, n4.y, NODE_W, '4 After tool', countLine(p, 'after')))
   // Out of the ring once Claude needs no more tools.
   parts.push(down(n4.x, n4.y + NODE_H / 2, p5))
@@ -148,6 +170,14 @@ export function loopSvg(p: LoopPicture): string {
 
 /** What the picture says, for a reader that cannot see it. */
 export function loopAlt(p: LoopPicture, liveLine: string): string {
-  const c = (b: PictureBeat) => p.counts[b] ?? 0
-  return `The loop: 1 you send a message; then for each tool, 2 before the tool (${plural(c('before'), 'pedal')}), 3 the tool runs, 4 after the tool (${plural(c('after'), 'pedal')}); then 5 Claude finishes (${plural(c('finish'), 'pedal')}). ${liveLine}`
+  // The same facts the drawing shows: every box, its pedal count, its class, and the marks on it.
+  // The live line carries the tool count the hub shows.
+  const on = (b: PictureBeat) => `${plural(whole(p.counts[b]), 'pedal')}${p.looped[b] ? ', from a playing loop' : ''}`
+  const hasStart = whole(p.counts.start) > 0
+  const last = p.act && Object.hasOwn(ACT_INFO, p.act) ? `, last action: ${ACT_INFO[p.act].name}` : ''
+  return [
+    `The loop: ${hasStart ? `0 when a session starts (${on('start')}); then ` : ''}1 you send a message (${on('prompt')}); then for each tool, 2 before the tool (${on('before')}), 3 the tool runs${last}, 4 after the tool (${on('after')}); then 5 Claude finishes (${on('finish')}).`,
+    `Step classes: ${hasStart ? '0 Prepare, ' : ''}1 Receive, 2 Gate, 3 Act, 4 Check, 5 Hand back.`,
+    liveLine,
+  ].filter(Boolean).join(' ')
 }

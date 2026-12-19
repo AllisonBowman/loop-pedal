@@ -89,6 +89,11 @@ describe('command triage', () => {
 describe('rule triage', () => {
   test('blanket and interpreter rules are flagged', async () => {
     expect(classifyRule('Bash').risk).toBe('never')
+    // Only the bare tool and "*" alone are called every command. Other wildcard-only patterns stay flagged, with no such claim.
+    for (const rule of ['Bash', 'Bash(*)', 'PowerShell', 'PowerShell(*)']) expect(classifyRule(rule)).toEqual({ risk: 'never', why: 'any shell command at all' })
+    for (const rule of ['Bash(* *)', 'Bash(* * *)', 'Bash(**)', 'Bash(:*)', 'Bash()', 'Bash( )', 'Bash( * )', 'Bash(*:*)', 'PowerShell(:*)', 'PowerShell(* *)']) {
+      expect(classifyRule(rule)).toEqual({ risk: 'never', why: 'a pattern of wildcards or empty brackets alone, which may match most shell commands' })
+    }
     expect(classifyRule('Bash(*)').risk).toBe('never')
     expect(classifyRule('Bash(python *)').risk).toBe('never')
     expect(classifyRule('Bash(curl *)').risk).toBe('risky')
@@ -131,6 +136,7 @@ const local: Layer = {
     hooks: {
       PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: './.claude/hooks/tonight.sh', timeout: 900 }] }],
       Notification: [{ matcher: 'mcp__memory', hooks: [{ type: 'command', command: 'notify', if: 'Bash(x)' }] }],
+      PostToolUse: [{ matcher: 'mcp__memory', hooks: [{ type: 'command', command: 'echo after' }] }],
     },
   },
 }
@@ -156,6 +162,123 @@ describe('lint', () => {
 
   test('flags missing scripts, typo events, ignored matchers, if on the wrong event, bare MCP matchers, slow gates', async () => {
     for (const id of ['missing', 'event', 'matcher', 'if', 'mcpmatch', 'slow']) expect(ids).toContain(id)
+  })
+
+  test('only a plain MCP server name is called a matcher that matches nothing', async () => {
+    const mk = (matcher: string, event = 'PreToolUse'): Layer => ({ source: 'user', settings: { hooks: { [event]: [{ matcher, hooks: [{ type: 'command', command: 'echo x' }] }] } } })
+    const found = (matcher: string, event?: string) => lint([mk(matcher, event)]).find(f => f.id.startsWith('mcpmatch:'))
+    const flagged = (matcher: string, event?: string) => found(matcher, event) !== undefined
+    for (const m of ['mcp__memory', 'mcp__my-server', 'mcp__my_server']) expect(flagged(m)).toBe(true)
+    // A pattern or a list does match tools, and so does a server with a tool named.
+    for (const m of ['mcp__.*', 'mcp__memory.*', 'mcp__memory__.*', 'mcp__memory|Bash', 'mcp__memory__create_entities', 'Bash', '']) expect(flagged(m)).toBe(false)
+  })
+
+  test('a list of nothing but MCP server names matches no tool either, however it is spaced', async () => {
+    const mk = (matcher: string, event = 'PreToolUse'): Layer => ({ source: 'user', settings: { hooks: { [event]: [{ matcher, hooks: [{ type: 'command', command: 'echo x' }] }] } } })
+    const found = (matcher: string, event?: string) => lint([mk(matcher, event)]).find(f => f.id.startsWith('mcpmatch:'))
+    // "|" and "," both separate exact names, and spaces around a name are dropped.
+    for (const m of ['mcp__a|mcp__b', 'mcp__a, mcp__b', 'mcp__a ', ' mcp__a', 'mcp__a__', 'mcp__']) expect(found(m)).toBeDefined()
+    // One real tool in the list is enough for it to match something.
+    for (const m of ['mcp__a|Bash', 'mcp__a, mcp__b__tool', 'mcp__a|mcp__b__.*']) expect(found(m)).toBeUndefined()
+    expect(found('mcp__a')?.detail).toBe('A bare MCP server name matches no tool. Use "mcp__a__.*" to match every tool on that server.')
+    expect(found('mcp__a, mcp__b')?.detail).toBe('Bare MCP server names match no tool. Use "mcp__a__.*|mcp__b__.*" to match every tool on those servers.')
+    expect(found('mcp__a__')?.detail).toBe('A bare MCP server name matches no tool. Use "mcp__a__.*" to match every tool on that server.')
+    expect(found('mcp__')?.detail).toBe('A bare MCP server name matches no tool.')
+  })
+
+  test('a matcher is checked against tool names only on the events that match on tools', async () => {
+    const mk = (matcher: string, event: string): Layer => ({ source: 'user', settings: { hooks: { [event]: [{ matcher, hooks: [{ type: 'command', command: 'echo x' }] }] } } })
+    const ids = (matcher: string, event: string) => lint([mk(matcher, event)]).map(f => f.id.split(':')[0])
+    for (const event of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'PermissionDenied']) expect(ids('mcp__memory', event)).toContain('mcpmatch')
+    // Elsewhere the matcher is compared with something else, or with nothing.
+    for (const event of ['Stop', 'Notification', 'SessionStart', 'Elicitation', 'SubagentStop', 'UserPromptSubmit']) expect(ids('mcp__memory', event)).not.toContain('mcpmatch')
+  })
+
+  test('a matcher is called ignored only on the events Claude Code gives no matcher', async () => {
+    const mk = (event: string): Layer => ({ source: 'user', settings: { hooks: { [event]: [{ matcher: 'x', hooks: [{ type: 'command', command: 'echo x' }] }] } } })
+    const ignored = (event: string) => lint([mk(event)]).some(f => f.id.startsWith('matcher:'))
+    for (const event of ['UserPromptSubmit', 'PostToolBatch', 'Stop', 'TeammateIdle', 'TaskCreated', 'TaskCompleted', 'WorktreeCreate', 'WorktreeRemove', 'MessageDisplay', 'CwdChanged']) expect(ignored(event)).toBe(true)
+    // These match on something: the agent's type, why the session ended, what interrupted, how it started.
+    for (const event of ['SubagentStop', 'SessionEnd', 'Interrupt', 'SessionStart', 'PreToolUse', 'Notification']) expect(ignored(event)).toBe(false)
+  })
+
+  test('disableAllHooks says whose hooks still run, and counts only the ones it stops', async () => {
+    const hooks = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo x' }] }] }
+    const two = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo x' }, { type: 'command', command: 'echo y' }] }] }
+    const off = (layers: Layer[]) => lint(layers).find(f => f.id === 'disable-all-hooks')
+    // Yours alone: every hook on the board is one it stops.
+    const mine = off([{ source: 'user', settings: { disableAllHooks: true, hooks } }])
+    expect(mine?.title).toBe('All hooks are switched off')
+    expect(mine?.detail).toBe('disableAllHooks is true in You, every project (~/.claude/settings.json), so the 1 hook outside the managed file does not run.')
+    expect(mine?.itemIds).toEqual(['user|setting|disableAllHooks'])
+    // With hooks in the managed file too, those are not counted as stopped, and the title does not say "all".
+    const mixed = off([{ source: 'policy', settings: { hooks } }, { source: 'user', settings: { disableAllHooks: true, hooks: two } }])
+    expect(mixed?.title).toBe("Hooks are switched off, except your organisation's")
+    expect(mixed?.detail).toBe('disableAllHooks is true in You, every project (~/.claude/settings.json), so none of the 2 hooks outside the managed file run. The 1 in the managed file still runs.')
+    const onlyTheirs = off([{ source: 'policy', settings: { hooks: two } }, { source: 'user', settings: { disableAllHooks: true } }])
+    expect(onlyTheirs?.detail).toBe('disableAllHooks is true in You, every project (~/.claude/settings.json). No hook outside the managed file is set, so it switches nothing off yet. The 2 in the managed file still run.')
+    // Set in the organisation's own file, it stops theirs too.
+    const theirs = off([{ source: 'policy', settings: { disableAllHooks: true, hooks } }, { source: 'user', settings: { hooks: two } }])
+    expect(theirs?.title).toBe('All hooks are switched off')
+    expect(theirs?.detail).toMatch(/, so none of the 3 hooks on this board run\.$/)
+    expect(theirs?.itemIds).toEqual(['policy|setting|disableAllHooks'])
+    // One hook, or none, in the organisation's file: the sentence still reads as a sentence.
+    expect(off([{ source: 'policy', settings: { disableAllHooks: true, hooks } }])?.detail).toMatch(/, so the 1 hook on this board does not run\.$/)
+    expect(off([{ source: 'policy', settings: { disableAllHooks: true } }])?.detail).toMatch(/\. No hook is set on this board, so it switches nothing off yet\.$/)
+  })
+
+  test('To check never calls a pattern every command unless Claude Code does', async () => {
+    const broad = (rule: string) => lint([{ source: 'project', settings: { permissions: { allow: [rule] } } }]).find(f => f.id.startsWith('broad:'))
+    for (const rule of ['Bash(* *)', 'Bash(:*)', 'Bash()', 'Bash(**)']) {
+      expect(broad(rule)?.title).toBe(`Allow rule lets through more than it looks: ${rule}`)
+      expect(broad(rule)?.detail).toBe('a pattern of wildcards or empty brackets alone, which may match most shell commands. Claude can run whatever it matches without asking you.')
+    }
+    for (const rule of ['Bash', 'Bash(*)']) expect(broad(rule)?.detail).toMatch(/^any shell command at all\. Claude can run this without asking you\. Auto mode also drops rules this broad/)
+  })
+
+  test('a managed hook that never runs for its own reason is not said to still run', async () => {
+    const mine = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo mine' }] }] }
+    const off = (theirs: Record<string, unknown>) => lint([{ source: 'policy', settings: { hooks: theirs } }, { source: 'user', settings: { disableAllHooks: true, hooks: mine } }]).find(f => f.id === 'disable-all-hooks')
+    // A misspelt event, and a matcher that is the name of no tool: Claude Code runs neither.
+    for (const theirs of [
+      { PreToolUze: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo audit' }] }] },
+      { PreToolUse: [{ matcher: 'mcp__memory', hooks: [{ type: 'command', command: 'echo audit' }] }] },
+    ]) {
+      expect(off(theirs)?.title).toBe('All hooks are switched off')
+      expect(off(theirs)?.detail).toBe('disableAllHooks is true in You, every project (~/.claude/settings.json), so the 1 hook outside the managed file does not run.')
+    }
+    // One that does run is still named, beside one that does not.
+    const both = off({ PreToolUze: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo audit' }] }], PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo audit' }] }] })
+    expect(both?.title).toBe("Hooks are switched off, except your organisation's")
+    expect(both?.detail).toMatch(/so the 1 hook outside the managed file does not run\. The 1 in the managed file still runs\.$/)
+  })
+
+  test('the same rule in allow and in deny or ask is called dead only when the two are certain to match the same calls', async () => {
+    const shadows = (layers: Layer[]) => lint(layers).filter(f => f.id.startsWith('shadow:')).length
+    const perms = (source: Layer['source'], permissions: Record<string, string[]>): Layer => ({ source, settings: { permissions } })
+    // One leading slash starts at each rule's own settings file: ~/.claude for yours, the project for the project's.
+    expect(shadows([perms('user', { ask: ['Edit(/docs/**)'] }), perms('project', { allow: ['Edit(/docs/**)'] })])).toBe(0)
+    expect(shadows([perms('flag', { deny: ['Read(/secrets/**)'] }), perms('project', { allow: ['Read(/secrets/**)'] })])).toBe(0)
+    // The project's two files share a folder; two slashes and ~/ are the same place everywhere.
+    expect(shadows([perms('project', { ask: ['Edit(/docs/**)'] }), perms('local', { allow: ['Edit(/docs/**)'] })])).toBe(1)
+    expect(shadows([perms('user', { deny: ['Read(//etc/**)', 'Read(~/.ssh/**)'] }), perms('project', { allow: ['Read(//etc/**)', 'Read(~/.ssh/**)'] })])).toBe(2)
+    // A "!" pattern after the deny, in the same list of the same file, takes paths back out of it: the allow decides those.
+    expect(shadows([perms('project', { deny: ['Edit(*.env)', 'Edit(!sample.env)'], allow: ['Edit(*.env)'] })])).toBe(0)
+    // Listed first it takes nothing out, and neither does one in another file or another list.
+    expect(shadows([perms('project', { deny: ['Edit(!sample.env)', 'Edit(*.env)'], allow: ['Edit(*.env)'] })])).toBe(1)
+    expect(shadows([perms('project', { deny: ['Edit(*.env)'], allow: ['Edit(*.env)'] }), perms('local', { deny: ['Edit(!sample.env)'] })])).toBe(1)
+    expect(shadows([perms('project', { deny: ['Edit(*.env)'], ask: ['Edit(!sample.env)'], allow: ['Edit(*.env)'] })])).toBe(1)
+    // The "!" pattern itself refuses nothing, so an allow with the same text is not dead because of it.
+    expect(shadows([perms('project', { deny: ['Edit(!sample.env)'], allow: ['Edit(!sample.env)'] })])).toBe(0)
+    // A "!" cannot reopen a file inside a folder that is blocked as a whole, so that allow is still dead.
+    expect(shadows([perms('project', { deny: ['Read(secrets/)', 'Read(!secrets/ok.txt)'], allow: ['Read(secrets/)'] })])).toBe(1)
+    expect(shadows([perms('project', { deny: ['Read(./a/b/)', 'Read(!./a/b/c/**)'], allow: ['Read(./a/b/)'] })])).toBe(1)
+    // That is certain only of a folder named whole, and of a "!" that names something inside it.
+    for (const [deny, carve] of [['Read(secrets/)', 'Read(!secrets/)'], ['Read(secrets/)', 'Read(!secrets)'], ['Read(secrets/)', 'Read(!*.txt)'], ['Read(secrets/)', 'Read(!secretsold/ok.txt)'], ['Read(secrets/)', 'Read(!secrets/../ok.txt)'], ['Read(secrets/**)', 'Read(!secrets/ok.txt)'], ['Read(sec*/)', 'Read(!sec*/ok.txt)'], ['Read(../secrets/)', 'Read(!../secrets/ok.txt)']] as const) {
+      expect(shadows([perms('project', { deny: [deny, carve], allow: [deny] })])).toBe(0)
+    }
+    // It reaches relative paths only: a path that names the disk or your home folder is not opened up.
+    expect(shadows([perms('project', { deny: ['Read(~/notes/**)', 'Read(!~/notes/public/**)'], allow: ['Read(~/notes/**)'] })])).toBe(1)
   })
 
   test('flags gate hooks stacked across layers (the old-hook-vs-new-workflow collision)', async () => {
