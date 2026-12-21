@@ -17,7 +17,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ElementTable, Register } from 'claude-code'
 
-import type { ActivityRow, BoardTab, Draft, Live, Mechanic, Recording, SnapshotLoop, SnapshotPedal, SnapshotPlaying, Pending, Snapshot, SnapshotApplied, SnapshotLayer, SnapshotParked } from '../types'
+import type { ActivityRow, LiveChanges, TurnRow, BoardTab, Draft, Live, Mechanic, Recording, SnapshotLoop, SnapshotPedal, SnapshotPlaying, Pending, Snapshot, SnapshotApplied, SnapshotLayer, SnapshotParked } from '../types'
 import {
   EDITABLE,
   MECHANIC_SYSTEM,
@@ -63,6 +63,9 @@ import type { Applied, FrictionCount, HookItem, Item, Layer, PhoneKey, Source, U
 import { checkName, checkPedal, describeHooksOp, invertHooksOp, loopFindings, loopHooks, missingPedals, parseHooksOp, parseLoop, pedalOfHook, pedalText, playLoop, sanitisePlayRecord, stopLoop, suggestPedals, toHook } from './loop'
 import type { HooksOp, Pedal, PlayRecord } from './loop'
 import { loopAlt, loopSvg } from './loopsvg'
+import { askedTo, messageLine, storyOf, turnSummary } from './story'
+import { CARDS, DONE_LINE, SOUNDS, askLine, checkLive, nextSound } from './changes'
+import type { Card, LiveKey } from './changes'
 import type { LoopPicture, PictureBeat } from './loopsvg'
 import { ACT_CLASSES, ACT_INFO, STEP_CLASS, STEP_CLASSES, STEP_INFO, actClassOf, hereParts, tallyActs } from './ontology'
 import type { BeatSetup, StepBeat, StepClass } from './ontology'
@@ -78,13 +81,40 @@ const REFRESH_MS = 4000
 const ACTIVITY_MAX = 150
 const JOURNAL_MAX = 30
 
-const tabAtom = atom({ plugin: 'loop-pedal', key: 'tab' } as const, 'loop' as BoardTab)
+const tabAtom = atom({ plugin: 'loop-pedal', key: 'tab' } as const, 'session' as BoardTab)
 /** Where Claude is in the loop right now: drives the live beat on the Loop tab and the band. */
 const liveAtom = atom({ plugin: 'loop-pedal', key: 'live' } as const, { phase: 'idle', tool: '', subject: '', laps: 0 } as Live)
 const snapAtom = atom({ plugin: 'loop-pedal', key: 'snapshot' } as const, null as Snapshot | null, { shape: 'snap-3' })
 const recordingAtom = atom({ plugin: 'loop-pedal', key: 'recording' } as const, { on: false, turn: 0, steps: [] } as Recording)
 const draftAtom = atom({ plugin: 'loop-pedal', key: 'draft' } as const, null as Draft | null)
 const activityAtom = atom({ plugin: 'loop-pedal', key: 'activity' } as const, [] as ActivityRow[], { shape: 'act-2' })
+/** The messages you sent in this session, newest last: the story on This session tells each one. */
+const turnsAtom = atom({ plugin: 'loop-pedal', key: 'turns' } as const, [] as TurnRow[])
+const TURNS_MAX = 30
+/** The message Claude is working on now, so each recorded call names it. Starts over when the mod reloads. */
+let currentTurn: string | undefined
+/** The live changes on for this project: a sound or a spoken line. Kept in the store, mirrored here for drawing. */
+const changesAtom = atom({ plugin: 'loop-pedal', key: 'changes' } as const, {} as LiveChanges)
+const changesKey = async ($: $T): Promise<string> => `changes:${(await resolvePaths($)).projectRoot}`
+async function loadChanges($: $T): Promise<LiveChanges> {
+  const live = checkLive(await $.store.get(await changesKey($)))
+  await update($, changesAtom, () => live)
+  return live
+}
+async function setChange($: $T, key: LiveKey, value: LiveChanges[LiveKey] | undefined): Promise<void> {
+  const cur = checkLive(await $.store.get(await changesKey($)))
+  const next = checkLive({ ...cur, [key]: value })
+  await $.store.set(await changesKey($), next)
+  await update($, changesAtom, () => next)
+}
+/** Plays or says it without holding up the turn; a machine with no player or voice just stays quiet. */
+function sound($: $T, id: string | undefined): void {
+  const s = SOUNDS.find(x => x.id === id)
+  if (s) void $.audio.play({ asset: s.asset }).catch(() => undefined)
+}
+function speak($: $T, text: string): void {
+  void $.audio.speak(text).catch(() => undefined)
+}
 const confirmAtom = atom({ plugin: 'loop-pedal', key: 'confirm' } as const, null as Pending | null)
 const noticeAtom = atom({ plugin: 'loop-pedal', key: 'notice' } as const, '')
 /** Whether the longer explanations are showing. Off by default: the board leads with pictures. */
@@ -1042,6 +1072,8 @@ function cut(text: string, width: number): string {
 
 /** The two places on the top bar, plus Ask. Breadboard's own tabs show only inside it. */
 const TOP_TABS: readonly [string, BoardTab, string][] = [
+  ['tab-session', 'session', 'This session'],
+  ['tab-changes', 'changes', 'Change it'],
   ['tab-loop', 'loop', 'Loop'],
   ['tab-breadboard', 'home', 'Breadboard'],
   ['tab-mechanic', 'mechanic', 'Ask'],
@@ -1049,6 +1081,8 @@ const TOP_TABS: readonly [string, BoardTab, string][] = [
 const BOARD_TABS: readonly BoardTab[] = ['home', 'board', 'lint', 'activity', 'profiles']
 
 const TAB_LABEL: Record<BoardTab, string> = {
+  changes: 'Change it',
+  session: 'This session',
   loop: 'Loop',
   home: 'Overview',
   board: 'Settings',
@@ -1059,6 +1093,8 @@ const TAB_LABEL: Record<BoardTab, string> = {
 }
 
 const TAB_LEAD: Record<BoardTab, string> = {
+  changes: 'Ways to change how this session works, by the step they act on. Each says what it does, what it writes (some write nothing), its effect, its risk and how to undo it.',
+  session: 'What Claude Code did with each message you sent in this session, step by step: each tool Claude asked to use, what decided whether it ran (a rule, a script, a setting or the mode), and what happened.',
   loop: 'The loop Claude runs every time you send a message, with the pedals (scripts) set to run on each beat. Change the pedals in Breadboard.',
   home: 'What your setup lets Claude do, how one action gets decided, and where to go next.',
   board: 'Every settings file Claude Code reads for this project, highest first, with each rule sorted by what it does.',
@@ -1070,6 +1106,8 @@ const TAB_LEAD: Record<BoardTab, string> = {
 
 /** The few words every tab opens with. The full sentence in TAB_LEAD shows when Explain is on. */
 const TAB_SHORT: Record<BoardTab, string> = {
+  changes: 'Ways to change this session, with their effects and risks.',
+  session: 'What Claude Code did with your messages, step by step.',
   loop: "Claude's loop, and the pedals on each beat.",
   home: 'Your setup at a glance.',
   board: 'Every settings file, highest first.',
@@ -1200,7 +1238,7 @@ function TabBar(els: Els, $: $T, tab: BoardTab, snap: Snapshot | null, acts: Act
           {BOARD_TABS.map((id, i) => {
             const n = count[id]
             const label = `${TAB_LABEL[id]}${n ? ` (${n})` : ''}`
-            return <Button key={`tab-${id}`} label={tab === id ? `• ${label}` : label} hotkey={String(i + 4)} dimColor={tab !== id} onPress={() => goTo($, id)} />
+            return <Button key={`tab-${id}`} label={tab === id ? `• ${label}` : label} hotkey={String((i + TOP_TABS.length + 1) % 10)} dimColor={tab !== id} onPress={() => goTo($, id)} />
           })}
         </Box>
       ) : null}
@@ -1466,6 +1504,137 @@ function BeatRow(els: Els, n: number, beat: LoopBeat, label: string, live: Live,
   )
 }
 
+// --- Change it: ways to change this session ------------------------------------------
+
+const STEP_ORDER = ['receive', 'gate', 'act', 'check', 'handback'] as const
+
+function ChangesView(els: Els, $: $T, snap: Snapshot, changes: LiveChanges, width: number, help: boolean) {
+  const { Box, Text, Button } = els
+  const isOn = (c: Card) => (c.live ? Boolean(changes[c.live]) : false)
+  const soundOf = (c: Card) => (c.live === 'doneSound' || c.live === 'askSound' ? changes[c.live] : undefined)
+  const wrap = (t: string) => cut(t, Math.max(20, width) * 4)
+  const card = (c: Card) => {
+    const on = isOn(c)
+    const isSound = c.live === 'doneSound' || c.live === 'askSound'
+    const chosen = SOUNDS.find(s => s.id === (soundOf(c) ?? 'chime'))!
+    return (
+      <Box key={`card-${c.id}`} flexDirection="column" marginTop={1}>
+        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+          {c.kind === 'live' ? <Text bold color={on ? 'success' : undefined}>{on ? '● on' : '○ off'}</Text> : null}
+          <Text bold>{c.title}</Text>
+        </Box>
+        <Text dimColor>{`step: ${STEP_INFO[c.step].name} · ${c.kind === 'live' ? 'Loop Pedal does it, writes no settings' : 'written into this project’s settings'}`}</Text>
+        <Text>{wrap(c.what)}</Text>
+        <Text>{wrap(`Effect: ${c.effect}`)}</Text>
+        <Text color="warning">{wrap(`Risk: ${c.risk}`)}</Text>
+        {help ? <Text dimColor>{wrap(`Writes: ${c.writes}`)}</Text> : null}
+        {help ? <Text dimColor>{wrap(`Undo: ${c.undo}`)}</Text> : null}
+        <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+          {c.kind === 'live' && c.live ? (
+            <Button key={`live-${c.id}`} label={on ? 'Turn off' : 'Turn on'} onPress={() => setChange($, c.live!, on ? undefined : isSound ? chosen.id : true)} />
+          ) : null}
+          {isSound && on ? <Button key={`pick-${c.id}`} label={`Sound: ${chosen.name} ▸`} dimColor onPress={() => setChange($, c.live!, nextSound(chosen.id))} /> : null}
+          {isSound ? <Button key={`hear-${c.id}`} label="▶ Hear it" dimColor onPress={() => sound($, chosen.id)} /> : null}
+          {c.live === 'doneSpeak' ? <Button key={`hear-${c.id}`} label="▶ Hear it" dimColor onPress={() => speak($, DONE_LINE)} /> : null}
+          {c.live === 'askSpeak' ? <Button key={`hear-${c.id}`} label="▶ Hear it" dimColor onPress={() => speak($, askLine('run npm test'))} /> : null}
+          {c.goTo ? <Button key={`go-${c.id}`} label={`${c.goLabel ?? 'Open'} →`} onPress={() => goTo($, c.goTo!)} /> : null}
+        </Box>
+      </Box>
+    )
+  }
+  const onCount = CARDS.filter(isOn).length
+  return (
+    <Box flexDirection="column">
+      <Box marginTop={1}>{SectionTitle(els, 'changes-live', `Loop Pedal does these itself${onCount ? ` · ${onCount} on` : ''}`)}</Box>
+      <Text dimColor>They write nothing to your settings files and stop when Loop Pedal is off or uninstalled.</Text>
+      {STEP_ORDER.flatMap(st => CARDS.filter(c => c.kind === 'live' && c.step === st)).map(card)}
+      <Box marginTop={1}>{SectionTitle(els, 'changes-built', 'Written into this project’s settings')}</Box>
+      <Text dimColor>Made on the tab each one names. Most go into this project’s private settings file (.claude/settings.local.json); switching a script off edits the file that holds it. A change that loosens anything asks first, and Undo puts it back.</Text>
+      {STEP_ORDER.flatMap(st => CARDS.filter(c => c.kind === 'built' && c.step === st)).map(card)}
+    </Box>
+  )
+}
+
+
+// --- This session: the story of each message ---------------------------------------
+
+/** The story of the last message, in sentences, from what the pane recorded. Before any message: what is set up for the next one. */
+function SessionView(els: Els, snap: Snapshot, live: Live, acts: ActivityRow[], turns: TurnRow[], width: number, help: boolean) {
+  const { Box, Text } = els
+  const story = storyOf(turns, acts, snap.layers)
+  const hooks = itemsOf(snap).filter((i): i is HookItem => i.kind === 'hook').filter(hk => neverOf(hk, snap.findings) === undefined)
+  const scriptsOn = (event: string) => hooks.filter(hk => hk.event === event).length
+  const rules = setupCounts(snap.layers as Layer[])
+  const setLine = (n: number, when: string) => (n ? `${plural(n, 'script')} (hooks) set to run ${when}.` : '')
+  const step = (key: string, n: string, cls: string, lines: { text: string; color?: string; dim?: boolean; bold?: boolean }[]) => (
+    <Box key={key} flexDirection="column" marginTop={1}>
+      <Box flexDirection="row" columnGap={1}>
+        <Text bold color="claude">{n}</Text>
+        <Box flexShrink={1} flexDirection="column">
+          {lines.map((l, i) => (
+            <Text key={`${key}-${i}`} bold={l.bold} color={l.color} dimColor={l.dim}>{cut(l.text, Math.max(20, width - n.length - 1) * (l.bold ? 1 : 3))}</Text>
+          ))}
+          <Text dimColor>{`step: ${cls}`}</Text>
+        </Box>
+      </Box>
+    </Box>
+  )
+  const last = story[story.length - 1]
+  if (!last) {
+    return (
+      <Box flexDirection="column">
+        <Box marginTop={1}>{SectionTitle(els, 'story-title', 'Nothing yet')}</Box>
+        <Text>Send Claude a message. This page then tells, step by step, what Claude Code did with it.</Text>
+        <Box marginTop={1}>{SectionTitle(els, 'story-ready', 'What is set up for your next message')}</Box>
+        <Text>{`1. You send it.${scriptsOn('UserPromptSubmit') ? ` ${setLine(scriptsOn('UserPromptSubmit'), 'when you do')}` : ''}`}</Text>
+        <Text>{`2. Claude picks a tool. Before it runs, Claude Code checks${scriptsOn('PreToolUse') ? ` ${plural(scriptsOn('PreToolUse'), 'script')} (hooks), then` : ''} your rules: ${rules.deny} block, ${rules.ask} ask-first, ${rules.allow} allow. The first match decides; with none, the permission mode does.`}</Text>
+        <Text>{`3. The tool runs.${scriptsOn('PostToolUse') ? ` Then ${setLine(scriptsOn('PostToolUse'), 'after it').toLowerCase()}` : ''} Steps 2 and 3 repeat for each tool.`}</Text>
+        <Text>{`4. Claude finishes and hands back to you.${scriptsOn('Stop') ? ` ${setLine(scriptsOn('Stop'), 'then')}` : ''}`}</Text>
+      </Box>
+    )
+  }
+  const working = last && live.phase !== 'idle' && live.phase !== 'finish'
+  const MAX_CALLS = help ? 30 : 8
+  const shown = last.calls.slice(-MAX_CALLS)
+  const hidden = last.calls.length - shown.length
+  const earlier = story.slice(0, -1).reverse().slice(0, help ? 10 : 3)
+  const prompts = scriptsOn('UserPromptSubmit')
+  const MARK: Record<'allow' | 'ask' | 'deny', string> = { allow: '✓', ask: '?', deny: '✕' }
+  return (
+    <Box flexDirection="column">
+      <Box marginTop={1}>{SectionTitle(els, 'story-title', story.length > 1 ? `Your last message (${story.length} so far)` : 'Your message')}</Box>
+      {step('story-you', '1', 'Receive', [
+        { text: `You sent: “${messageLine(last.turn.text, 200)}”`, bold: true },
+        ...(prompts ? [{ text: setLine(prompts, 'as you sent it'), dim: true }] : []),
+      ])}
+      {hidden ? <Text dimColor>{`  … ${plural(hidden, 'earlier tool call')} on this message (? Explain shows up to 30)`}</Text> : null}
+      {shown.map((c, i) => step(`story-call-${c.row.id ?? i}`, String(i + 2 + hidden), didRun(c.row) ? 'Gate → Act' : 'Gate', [
+        { text: c.asked, bold: true },
+        { text: `${MARK[c.row.decision]} ${c.decided}`, color: LIST_COLOR[c.row.decision] },
+        { text: c.result, dim: true },
+      ]))}
+      {last.calls.length === 0 && !working ? <Text dimColor>  Claude answered without using a tool.</Text> : null}
+      {working
+        ? step('story-now', String(last.calls.length + 2), 'working', [{ text: live.tool ? `Now: Claude is on ${live.tool}${live.subject ? ` ${live.subject}` : ''}.` : 'Now: Claude is thinking.', bold: true }])
+        : step('story-done', String(last.calls.length + 2), 'Hand back', [
+            { text: 'Claude finished and handed back to you.', bold: true },
+            ...(scriptsOn('Stop') ? [{ text: setLine(scriptsOn('Stop'), 'when Claude finishes'), dim: true }] : []),
+          ])}
+      {earlier.length ? (
+        <Box flexDirection="column" marginTop={1}>
+          {SectionTitle(els, 'story-earlier', 'Earlier messages')}
+          {earlier.map(t => (
+            <Box key={`story-turn-${t.turn.id}`} flexDirection="column">
+              <Text>{cut(`“${messageLine(t.turn.text, 200)}”`, width)}</Text>
+              <Text dimColor>{cut(`   ${turnSummary(t.calls)}`, width)}</Text>
+            </Box>
+          ))}
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
+
 function LoopView(els: Els, $: $T, snap: Snapshot, live: Live, rec: Recording, draft: Draft | null, width: number, help: boolean, acts: ActivityRow[]) {
   const { Box, Text, Button } = els
   const hooks = itemsOf(snap).filter((i): i is HookItem => i.kind === 'hook')
@@ -1694,7 +1863,7 @@ function RecordSection(els: Els, $: $T, rec: Recording, draft: Draft | null, wid
 
 // --- Overview (Breadboard) ------------------------------------------------------
 
-function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
+function StartView(els: Els, $: $T, snap: Snapshot, help: boolean, changes: LiveChanges = {}) {
   const { Box, Text, Button } = els
   const hasSvg = drawsPictures && 'Svg' in els
   const layers = snap.layers as Layer[]
@@ -1827,9 +1996,35 @@ function StartView(els: Els, $: $T, snap: Snapshot, help: boolean) {
     </Box>
   ) : null
 
+  // 2. What you have changed, from every place a change is made, each with where to adjust it.
+  const soundName = (id?: string) => SOUNDS.find(x => x.id === id)?.name
+  const mine: { key: string; text: string; tab: BoardTab }[] = [
+    ...(changes.doneSound ? [{ key: 'done-sound', text: `♪ ${soundName(changes.doneSound)} when Claude finishes`, tab: 'changes' as BoardTab }] : []),
+    ...(changes.askSound ? [{ key: 'ask-sound', text: `♪ ${soundName(changes.askSound)} when a call needs your permission`, tab: 'changes' as BoardTab }] : []),
+    ...(changes.doneSpeak ? [{ key: 'done-speak', text: '“Claude is done” said aloud', tab: 'changes' as BoardTab }] : []),
+    ...(changes.askSpeak ? [{ key: 'ask-speak', text: 'What Claude asks, said aloud', tab: 'changes' as BoardTab }] : []),
+    ...onNames.map(n => ({ key: `preset-${n}`, text: `Preset ${n} on`, tab: 'profiles' as BoardTab })),
+    ...Object.values(snap.playing ?? {}).map(pl => ({ key: `loop-${pl.name}`, text: `Loop “${pl.name}” playing`, tab: 'loop' as BoardTab })),
+    ...(snap.parked.length ? [{ key: 'parked', text: `${plural(snap.parked.length, 'script')} switched off`, tab: 'board' as BoardTab }] : []),
+  ]
+  const yours = (
+    <Box key="yours" flexDirection="column" marginTop={1}>
+      {SectionTitle(els, 'yours-title', `Your changes${mine.length ? ` · ${mine.length}` : ''}`)}
+      {mine.length === 0 ? <Text dimColor>None yet. Sounds, spoken lines, pedals and presets you turn on show here, each with where to adjust it.</Text> : null}
+      {mine.map(c => (
+        <Box key={`yours-${c.key}`} flexDirection="row" columnGap={1} flexWrap="wrap">
+          <Text>{c.text}</Text>
+          <Button key={`adjust-${c.key}`} label="Adjust" dimColor onPress={() => goTo($, c.tab)} />
+        </Box>
+      ))}
+      <Button key="go-changes" label="See what you can change →" dimColor onPress={() => goTo($, 'changes')} />
+    </Box>
+  )
+
   return (
     <Box flexDirection="column">
       {now}
+      {yours}
       {goals}
       {flow}
       {ladder}
@@ -2300,7 +2495,7 @@ async function runCommand($: $T, e: { args: string; origin?: unknown }, name: 'p
   }
   if (sub === 'help') return { text: HELP }
   await refresh($, true)
-  await update($, tabAtom, () => (name === 'breadboard' ? 'home' : 'loop'))
+  await update($, tabAtom, () => (name === 'breadboard' ? 'home' : 'session'))
   const opened = await $.ui.open({ id: PANE, title: 'Loop Pedal', focus: true })
   if (opened.isPlaced) await toTop($)
   if (!opened.isPlaced) {
@@ -2320,6 +2515,7 @@ export const register: Register = on => {
     await $.command.register({ name: 'pedal', description: 'Open Loop Pedal: the loop Claude runs, and the pedals on each beat' })
     await $.command.register({ name: 'breadboard', description: "Open Breadboard, Loop Pedal's settings board" })
     await refresh($, true).catch(() => undefined)
+    await loadChanges($).catch(() => undefined)
     $.clock.every(REFRESH_MS, async () => {
       await refresh($).catch(() => undefined)
     })
@@ -2334,6 +2530,15 @@ export const register: Register = on => {
     if (!e.agentId) {
       await setLive($, () => ({ phase: 'prompt', tool: '', subject: '', laps: 0 }))
       try {
+        // A turn started without a typed message (a continuation) goes on with the message before it.
+        if (!(e.text ?? '').trim()) throw new Error('no message')
+        const at = await $.clock.now()
+        currentTurn = e.turnId
+        await update($, turnsAtom, list => [...list, { id: e.turnId, at, text: messageLine(e.text ?? '', 200) }].slice(-TURNS_MAX))
+      } catch {
+        // the story is best effort; the turn goes on either way
+      }
+      try {
         const rec = await read($, recordingAtom)
         if (rec.on && rec.steps.some(st => st.turn === rec.turn)) await update($, recordingAtom, r => ({ ...r, turn: r.turn + 1 }))
       } catch {
@@ -2346,6 +2551,15 @@ export const register: Register = on => {
   // Watch every permission decision. Returns core's verdict untouched.
   on('tool.check', async ($, e, next) => {
     const verdict = await next(e)
+    if (e.tool_use_id && !e.op && verdict.decision === 'ask') {
+      try {
+        const ch = await read($, changesAtom)
+        sound($, ch.askSound)
+        if (ch.askSpeak) speak($, askLine(askedTo(e.tool, subjectOf(e.tool, e.input))))
+      } catch {
+        // a sound is best effort; the question is asked either way
+      }
+    }
     if (e.tool_use_id && !e.op) {
       const checked = cut(subjectOf(e.tool, e.input), 60)
       const open = openCalls.get(e.tool_use_id)
@@ -2363,6 +2577,7 @@ export const register: Register = on => {
           subject: subjectOf(e.tool, e.input),
           // Friction is judged on the whole raw command, never the trimmed display text.
           ...(e.tool === 'Bash' ? { risk: classifyCommand(rawSubjectOf(e.input)).risk, prefix: commandPrefix(rawSubjectOf(e.input)) } : {}),
+          ...(currentTurn ? { turn: currentTurn } : {}),
           decision: verdict.decision,
           rule: verdict.rule,
           hook: verdict.hook,
@@ -2436,7 +2651,17 @@ export const register: Register = on => {
 
   // Asks that never reached a tool call by the end of the turn were refused.
   on('turn.complete', async ($, e, next) => {
-    if (!(e as { agentId?: string }).agentId) await setLive($, live => ({ ...live, phase: 'finish' }))
+    if (!(e as { agentId?: string }).agentId) {
+      await setLive($, live => ({ ...live, phase: 'finish' }))
+      // A turn you interrupted makes no sound: it is not Claude handing back.
+      if (!(e as { isAborted?: boolean }).isAborted) try {
+        const ch = await read($, changesAtom)
+        sound($, ch.doneSound)
+        if (ch.doneSpeak) speak($, DONE_LINE)
+      } catch {
+        // a sound is best effort
+      }
+    }
     try {
       const list = await read($, activityAtom)
       for (const r of list) {
@@ -2486,6 +2711,8 @@ export const register: Register = on => {
     const tab = await read($, tabAtom)
     const snap = await read($, snapAtom)
     const acts = await read($, activityAtom)
+    const turns = await read($, turnsAtom)
+    const changes = await read($, changesAtom)
     const pending = await read($, confirmAtom)
     const notice = await read($, noticeAtom)
     const mech = await read($, mechanicAtom)
@@ -2498,13 +2725,15 @@ export const register: Register = on => {
 
     drawsPictures = PICTURE_SURFACES.has(e.surface)
     const body =
-      tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width, help, acts)
+      tab === 'session' ? SessionView(els, snap, live, acts, turns, width, help)
+      : tab === 'changes' ? ChangesView(els, $, snap, changes, width, help)
+      : tab === 'loop' ? LoopView(els, $, snap, live, rec, draft, width, help, acts)
       : tab === 'board' ? SettingsView(els, $, snap, width, help)
       : tab === 'lint' ? CheckView(els, $, snap, help)
       : tab === 'activity' ? HistoryView(els, $, snap, acts, width, help)
       : tab === 'profiles' ? PresetsView(els, $, snap, width, help)
       : tab === 'mechanic' ? AskView(els, $, mech, acts)
-      : StartView(els, $, snap, help)
+      : StartView(els, $, snap, help, changes)
 
     return (
       <Box flexDirection="column">

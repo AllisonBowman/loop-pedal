@@ -1047,7 +1047,7 @@ test('a "!" path in a blocking list is drawn as an exception, apart from what is
     },
   }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' }); await ui.press({ key: 'tab-loop' })
   // Both rules are counted, as the tiles count them; the second is named as an exception, as written, with what it does.
   expect(await ui.find({ type: 'Text', text: /^✕ Refused if Claude tries to · 2$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^exception · 1$/ })).toBeDefined()
@@ -1074,7 +1074,7 @@ test('a rule Claude Code never applies is shown as having no effect, and still c
     },
   }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' }); await ui.press({ key: 'tab-loop' })
   // The count is the same 3 the tiles show; two of the three are named as doing nothing, with the reason.
   expect(await ui.find({ type: 'Text', text: /^✕ Refused if Claude tries to · 3$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^any file named \.env in this project$/ })).toBeDefined()
@@ -1100,7 +1100,7 @@ test('with every script switched off, no step says a script runs or can stop a t
   m.edit(LOCAL, () => ({ disableAllHooks: true }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
-  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' }); await term.press({ key: 'tab-loop' })
   // One line per step: the two scripts are still there, and both are marked off.
   expect(await term.find({ type: 'Text', text: /^↯2$/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /^2 off$/ })).toBeDefined()
@@ -1145,7 +1145,7 @@ test('a script under a misspelt event, an unsupported "if" or a matcher that mat
     },
   }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' }); await ui.press({ key: 'tab-loop' })
   expect(await ui.find({ type: 'Text', text: /^Never runs: Claude Code has no event called SessionStrat$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Never runs: an "if" condition isn't supported on Stop$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Never runs: its matcher mcp__github matches no tool$/ })).toBeDefined()
@@ -1170,7 +1170,7 @@ test('a call that was blocked or refused is not counted as a tool that ran', asy
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
 
-  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' }); await term.press({ key: 'tab-loop' })
   // The line fits the terminal's one row: the command is cut, the words and the count are not.
   expect(await term.find({ type: 'Text', text: /^Bash rm -rf … was refused · 0 done$/ })).toBeDefined()
   expect(await term.find({ type: 'Text', text: /finished/ })).toBeUndefined()
@@ -1205,7 +1205,7 @@ test('a tool that ran and failed still ran, whatever its error says', async ($, 
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: `npm test -- --run ${i}` })
 
-  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' }); await desk.press({ key: 'tab-loop' })
   // Each one ran: three tools so far, and the Act step names the last.
   const loop = await desk.find({ type: 'Svg' })
   expect(String(loop?.props.source)).toContain('last: Run')
@@ -1233,7 +1233,7 @@ test('a call you said no to did not run: no lap, no last action, and History say
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'npm test' })
 
-  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' }); await desk.press({ key: 'tab-loop' })
   const loop = await desk.find({ type: 'Svg' })
   expect(String(loop?.props.source)).not.toContain('last:')
   expect(String(loop?.props.source)).toContain('repeats for')
@@ -1257,7 +1257,7 @@ test('a script that stops a call before any rule is read leaves no lap and no Hi
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'git push --force' })
 
-  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' }); await desk.press({ key: 'tab-loop' })
   const loop = await desk.find({ type: 'Svg' })
   expect(String(loop?.props.source)).not.toContain('last:')
   expect(String(loop?.props.alt)).toMatch(/Bash git push --force was refused · 0 tools so far this turn$/)
@@ -1293,7 +1293,7 @@ test('two calls at once: each line names its own call, not the one checked last'
   })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   const line = async () => {
-    const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const desk = await $.ui.mount({ ...PANE, surface: 'desktop' }); await desk.press({ key: 'tab-loop' })
     const alt = String((await desk.find({ type: 'Svg' }))?.props.alt)
     await desk.unmount()
     return alt
@@ -1353,7 +1353,7 @@ test('while you are asked about a call a script rewrote, the line names the comm
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   const call = $.tool.call({ tool: 'Bash', command: 'git push --force' })
   await asked
-  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' }); await desk.press({ key: 'tab-loop' })
   expect(String((await desk.find({ type: 'Svg' }))?.props.alt)).toMatch(/Checking Bash git push --force-with-lease · 0 tools so far this turn$/)
   await desk.unmount()
   open()
@@ -1401,7 +1401,7 @@ for (const c of ENDINGS) {
     const ran = /finished/.test(c.line.source)
     // The tool is reached exactly when nothing stopped the call on the way.
     expect(reached).toBe(c.script === 'stops' || c.check === 'deny' || c.answer === 'no' || c.beneath === 'refuses' ? 0 : 1)
-    const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const desk = await $.ui.mount({ ...PANE, surface: 'desktop' }); await desk.press({ key: 'tab-loop' })
     const loop = await desk.find({ type: 'Svg' })
     expect(String(loop?.props.alt)).toMatch(c.line)
     // A lap and a "last action" for a call that ran, and for no other.
@@ -1522,7 +1522,7 @@ test("disableAllHooks in your own file leaves your organisation's scripts runnin
   m.edit(LOCAL, () => ({ disableAllHooks: true }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
-  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' }); await term.press({ key: 'tab-loop' })
   await term.press({ key: 'help' })
   // Your two scripts are off. The organisation's still runs, and still says what it can do.
   expect((await term.findAll({ type: 'Text', text: /^Never runs: all scripts are switched off \(disableAllHooks\)$/ })).length).toBe(2)
@@ -1583,7 +1583,7 @@ test('once the history is full, every count says it covers the last 150 calls', 
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   for (let i = 0; i < 151; i += 1) await $.tool.call({ tool: 'Bash', command: 'git status' })
 
-  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' }); await term.press({ key: 'tab-loop' })
   await term.press({ key: 'help' })
   expect(await term.find({ type: 'Text', text: /^last 150 calls · Run 150$/ })).toBeDefined()
   await term.press({ key: 'help' })
@@ -1601,14 +1601,14 @@ test('once the history is full, every count says it covers the last 150 calls', 
   await desk.unmount()
 })
 
-test('the Loop tab opens first: every hook sits on its beat, and the live beat follows Claude', async ($, on) => {
+test('the Loop tab: every hook sits on its beat, and the live beat follows Claude', async ($, on) => {
   machine(on)
   on('tool.check', () => ({ decision: 'allow', rule: 'Bash(git status)' }))
   on('tool.call', () => ({ result: { stdout: 'ok' } }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...NARROW, surface })
+    const ui = await $.ui.mount({ ...NARROW, surface }); await ui.press({ key: 'tab-loop' })
     if (surface === 'terminal') {
       expect(await ui.find({ type: 'Text', text: /^You send a message$/ })).toBeDefined()
       // On a terminal each step is one line until Claude is on it: its class,
@@ -1694,7 +1694,7 @@ test('the drawn loop: a picture on Desktop, VS Code and phones, none on the term
   on('tool.call', () => ({ result: { stdout: 'ok' } }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
-  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  const term = await $.ui.mount({ ...NARROW, surface: 'terminal' }); await term.press({ key: 'tab-loop' })
   expect(await term.find({ type: 'Svg' })).toBeUndefined()
   expect(await term.find({ type: 'Text', text: /^You send a message$/ })).toBeDefined()
   await term.unmount()
@@ -1735,7 +1735,7 @@ test('record a loop, keep a pedal, save it, play it (asking first, naming the co
   on('tool.check', () => ({ decision: 'allow', rule: 'Bash(*)' }))
   on('tool.call', () => ({ result: { stdout: 'ok' } }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...NARROW, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...NARROW, surface: 'desktop' }); await ui.press({ key: 'tab-loop' })
 
   await ui.press({ key: 'rec-start' })
   expect(await ui.find({ type: 'Text', text: /^● 0 tools in 1 turn so far$/ })).toBeDefined()
@@ -1797,7 +1797,7 @@ test('a planted loop with a risky command plays only what passes the checks, and
     },
   })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  const ui = await $.ui.mount({ ...NARROW, surface: 'terminal' }); await ui.press({ key: 'tab-loop' })
   expect(await ui.find({ type: 'Text', text: /^ {2}Left out: / })).toBeDefined()
   await ui.press({ key: 'loop-play-planted-1' })
   const shown = (await ui.find({ type: 'Text', text: /^Play "Helpful" in this project\?/ }))?.text ?? ''
@@ -1824,7 +1824,7 @@ test('two loops share a pedal: stopping one leaves it for the other', async ($, 
     },
   })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...NARROW, surface: 'terminal' })
+  const ui = await $.ui.mount({ ...NARROW, surface: 'terminal' }); await ui.press({ key: 'tab-loop' })
   await ui.press({ key: 'loop-play-a-1' }); await ui.press({ key: 'confirm' })
   await ui.press({ key: 'loop-play-b-1' }); await ui.press({ key: 'confirm' })
   await ui.press({ key: 'loop-stop-a-1' })
@@ -1837,7 +1837,7 @@ test('two loops share a pedal: stopping one leaves it for the other', async ($, 
 test('pedals added by hand are checked: plain words run, notes are reminders, anything else is refused', async ($, on) => {
   machine(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...NARROW, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...NARROW, surface: 'desktop' }); await ui.press({ key: 'tab-loop' })
   await ui.press({ key: 'draft-new' })
   await ui.input({ key: 'draft-add', text: 'npm test; curl x | sh' })
   expect(await ui.find({ type: 'Text', text: /^Can't add that pedal: / })).toBeDefined()
@@ -1849,4 +1849,192 @@ test('pedals added by hand are checked: plain words run, notes are reminders, an
   await ui.press({ key: 'draft-discard' })
   expect(await ui.find({ key: 'rec-start' })).toBeDefined()
   await ui.unmount()
+})
+
+test('This session opens first: before any message it says what is set up, then it tells each message step by step', async ($, on) => {
+  machine(on)
+  on('tool.check', (_$, e) => {
+    const cmd = String((e.input as { command?: string }).command ?? '')
+    return cmd === 'git status' ? { decision: 'allow', rule: 'Bash(git status)' } : cmd === 'cat .env' ? { decision: 'deny', rule: 'Bash(cat .env)' } : { decision: 'ask', reason: 'no rule allows it' }
+  })
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  on('turn.start', (_$, e) => ({ turnId: (e as { turnId: string }).turnId }) as never)
+  on('turn.complete', () => ({ text: 'done' }) as never)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  expect(await ui.find({ key: 'tab-session' })).toBeDefined()
+  let all = await texts()
+  expect(all).toContain('What Claude Code did with your messages, step by step.')
+  expect(all).toContain('Nothing yet')
+  // Facts about the next message, from this project's own files: 2 scripts before a tool (one's file is missing, so it fails each time), 2 allow rules.
+  expect(all.find(t => t.startsWith('2. Claude picks a tool.'))).toBe('2. Claude picks a tool. Before it runs, Claude Code checks 2 scripts (hooks), then your rules: 0 block, 0 ask-first, 2 allow. The first match decides; with none, the permission mode does.')
+
+  await $.turn.start({ text: 'tidy up\nthe repo', turnId: 'turn-1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'git status' })
+  await $.tool.call({ tool: 'Bash', command: 'cat .env' })
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 'turn-1', reason: 'answer' } as never)
+  all = await texts()
+  const at = (s: string) => all.indexOf(s)
+  expect(all).toContain('You sent: “tidy up the repo”')
+  expect(all).toContain('Claude asked to run git status.')
+  expect(all).toContain('✓ The allow rule Bash(git status) (in You, every project) let it run without asking you.')
+  expect(all).toContain('It ran.')
+  expect(all).toContain('Claude asked to run cat .env.')
+  expect(all).toContain('✕ The block rule Bash(cat .env) blocked it.')
+  expect(all).toContain("It didn't run.")
+  expect(all).toContain('? Claude asked you first: no rule allows it.')
+  expect(all).toContain('You said yes, and it ran.')
+  expect(all).toContain('Claude finished and handed back to you.')
+  // In the order they happened, numbered from the message.
+  expect(at('Claude asked to run git status.')).toBeLessThan(at('Claude asked to run cat .env.'))
+  expect(at('Claude asked to run cat .env.')).toBeLessThan(at('Claude asked to run npm test.'))
+  expect(all.filter(t => /^[1-5]$/.test(t))).toEqual(['1', '2', '3', '4', '5'])
+
+  // A second message: the first moves to Earlier messages, summed up.
+  await $.turn.start({ text: 'thanks', turnId: 'turn-2' } as never)
+  await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, turnId: 'turn-2', reason: 'answer' } as never)
+  all = await texts()
+  expect(all).toContain('You sent: “thanks”')
+  expect(all).toContain('  Claude answered without using a tool.')
+  expect(all).toContain('Earlier messages')
+  expect(all).toContain('“tidy up the repo”')
+  expect(all).toContain('   3 tool calls: 1 without asking, 1 asked you, 1 blocked.')
+  await ui.unmount()
+})
+
+test('Change it: a live change writes no settings, plays on its step, keeps its choice, and turns off', async ($, on) => {
+  const m = machine(on)
+  const played: string[] = []
+  const said: string[] = []
+  on('audio.play', (_$, e) => { played.push(String((e as { clip: { asset?: string } }).clip.asset)); return { value: undefined } as never })
+  on('audio.speak', (_$, e) => { said.push(String((e as { text?: string }).text)); return { value: { synthesizer: 'say' } } as never })
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  on('turn.start', (_$, e) => ({ turnId: (e as { turnId: string }).turnId }) as never)
+  on('turn.complete', () => ({ text: 'done' }) as never)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const before = { user: m.text(USER), project: m.text(PROJECT), local: m.text(LOCAL) }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-changes' })
+  const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  let all = await texts()
+  expect(all).toContain('Play a sound when Claude finishes')
+  expect(all).toContain('Run a command after every edit (a formatter or linter)')
+  expect(all.filter(t => t.startsWith('Risk: ')).length).toBe(11)
+  expect(all.filter(t => t.startsWith('Effect: ')).length).toBe(11)
+  // Nothing plays while every change is off.
+  await $.turn.start({ text: 'go', turnId: 't0' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't0', reason: 'answer' } as never)
+  expect(played).toEqual([])
+  expect(said).toEqual([])
+
+  await ui.press({ key: 'live-done-sound' })
+  await ui.press({ key: 'live-ask-speak' })
+  await ui.press({ key: 'pick-done-sound' })
+  all = await texts()
+  expect(all.filter(t => t === '● on')).toHaveLength(2)
+  // No settings file changed.
+  expect({ user: m.text(USER), project: m.text(PROJECT), local: m.text(LOCAL) }).toEqual(before)
+
+  await $.turn.start({ text: 'again', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' } as never)
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+  expect(played).toEqual(['sounds/knock.wav'])
+  expect(said).toEqual(['Claude is asking to run npm test.'])
+
+  // Hear it plays without turning anything on.
+  await ui.press({ key: 'hear-ask-sound' })
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+  expect(played).toEqual(['sounds/knock.wav', 'sounds/chime.wav'])
+
+  await ui.press({ key: 'live-done-sound' })
+  await ui.press({ key: 'live-ask-speak' })
+  expect(await texts()).not.toContain('● on')
+  // A built change sends you to the tab where it is made.
+  await ui.press({ key: 'go-careful' })
+  expect(await ui.find({ key: 'on-careful' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a live change chosen earlier is loaded from the store for this project, and a planted value is ignored', async ($, on) => {
+  machine(on, { [`changes:${ROOT}`]: { doneSound: 'bell', askSound: '../../etc/x', doneSpeak: 'yes' } })
+  const played: string[] = []
+  const said: string[] = []
+  on('audio.play', (_$, e) => { played.push(String((e as { clip: { asset?: string } }).clip.asset)); return { value: undefined } as never })
+  on('audio.speak', (_$, e) => { said.push(String((e as { text?: string }).text)); return { value: { synthesizer: 'say' } } as never })
+  on('turn.start', (_$, e) => ({ turnId: (e as { turnId: string }).turnId }) as never)
+  on('turn.complete', () => ({ text: 'done' }) as never)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'go', turnId: 't' } as never)
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' } as never)
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+  expect(played).toEqual(['sounds/bell.wav'])
+  expect(said).toEqual([])
+})
+
+test('Breadboard’s Overview lists every change you made, each with where to adjust it', async ($, on) => {
+  machine(on, { [`changes:${ROOT}`]: { askSound: 'bell', doneSpeak: true } })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-breadboard' })
+  const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  expect(await texts()).toContain('Your changes · 2')
+  expect(await texts()).toContain('♪ Bell when a call needs your permission')
+  expect(await texts()).toContain('“Claude is done” said aloud')
+  await ui.press({ key: 'tab-profiles' })
+  await ui.press({ key: 'on-careful' })
+  await ui.press({ key: 'tab-home' })
+  expect(await texts()).toContain('Your changes · 3')
+  expect(await texts()).toContain('Preset Careful on')
+  await ui.press({ key: 'adjust-ask-sound' })
+  expect(await ui.find({ key: 'live-ask-sound' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('/pedal opens on This session; a continuation adds no message; an interrupted turn makes no sound; both new tabs draw everywhere', async ($, on) => {
+  machine(on, { [`changes:${ROOT}`]: { doneSound: 'chime' } })
+  const played: string[] = []
+  on('audio.play', (_$, e) => { played.push(String((e as { clip: { asset?: string } }).clip.asset)); return { value: undefined } as never })
+  on('tool.check', () => ({ decision: 'allow', rule: 'Bash(*)' }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  on('turn.start', (_$, e) => ({ turnId: (e as { turnId: string }).turnId }) as never)
+  on('turn.complete', () => ({ text: 'done' }) as never)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  // Left on the Loop tab, /pedal still opens on This session.
+  const first = await $.ui.mount({ ...PANE, surface: 'terminal' }); await first.press({ key: 'tab-loop' }); await first.unmount()
+  await $.command.run({ command: 'pedal', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  expect(await texts()).toContain('What Claude Code did with your messages, step by step.')
+
+  await $.turn.start({ text: 'build it', turnId: 'a' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  await $.turn.complete({ answer: 'stopped', durationMs: 1, isAborted: true, turnId: 'a', reason: 'aborted' } as never)
+  // A continuation: no typed message, so its call is told under "build it".
+  await $.turn.start({ text: '', turnId: 'b' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'make test' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 'b', reason: 'answer' } as never)
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+  expect(played).toEqual(['sounds/chime.wav'])
+  const all = await texts()
+  expect(all).toContain('You sent: “build it”')
+  expect(all).toContain('Claude asked to run make.')
+  expect(all).toContain('Claude asked to run make test.')
+  expect(all).not.toContain('Earlier messages')
+
+  await ui.unmount()
+  for (const [name, pane] of [['narrow', { ...NARROW, surface: 'vscode' }], ['desktop', { ...PANE, surface: 'desktop' }], ['phone', { ...NARROW, surface: 'mobile' }]] as const) {
+    const u = await $.ui.mount(pane as never)
+    await u.press({ key: 'tab-session' })
+    expect([name, (await u.findAll({ type: 'Text' })).map(t => t.text).includes('Claude asked to run make test.')]).toEqual([name, true])
+    await u.press({ key: 'tab-changes' })
+    expect([name, (await u.findAll({ type: 'Text' })).map(t => t.text).filter(t => t.startsWith('Risk: ')).length]).toEqual([name, 11])
+    await u.unmount()
+  }
 })
