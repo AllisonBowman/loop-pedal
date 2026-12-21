@@ -18,7 +18,7 @@ Every tab leads with a drawing, and the sentences wait behind **? Explain**. In 
 | Overview | Four tiles (run without asking, ask first, blocked, scripts), the ladder one action goes down, and the stack of settings files with the winner on top. |
 | To check | Three counters: Risky, Worth a look, For your info. |
 | History | One bar for how calls were decided, and a strip of the last 40, oldest first and read like text: a disc was not asked, a diamond asked you, a square was blocked. |
-| Presets | A dial from "Claude asks more" to "asks less", with a pin for each preset: filled when it is on, hollow when it is off, and marked "rules gone" when it is on but rules of its own are gone from the file. |
+| Presets | A dial from "Claude asks more" to "asks less", with a pin for each preset: filled when it is on, hollow when it is off, and marked "rules gone" when it is on but rules of its own are gone from the file, or "can't read" when the file can't be read. |
 
 A picture only ever holds fixed words and whole numbers, so nothing in a settings file can change one. Rules, commands and confirmations are still shown as exact text.
 
@@ -81,7 +81,7 @@ Runs before a command (Bash). It can stop it, change it, or approve what no rule
   ■ Hook script is missing: ~/.claude/hooks/last-week-guard.sh
 ```
 
-The same breakdown sits under the ladder on Overview and on each preset card, so "+34 ask first" says what the 34 are for. On Settings, every rule and script has its plain-words meaning beside the exact text. The wording comes from `hooks/explain.ts`.
+The same breakdown sits under the ladder on Overview and on each preset card that has rules to show. Under "+34 ask first" it says what the 34 rules the press would add are for; on a card that is on, what the rules in place are for. On Settings, every rule and script has its plain-words meaning beside the exact text. The wording comes from `hooks/explain.ts`.
 
 Each sentence says only what Claude Code does with the rule or script:
 
@@ -152,7 +152,7 @@ Everything says what it does in plain words, with the real term once in brackets
 | **Settings** | Every settings file, highest first, sorted into Blocked (deny), Asks you first (ask), Runs without asking (allow), Scripts on events (hooks) and other settings. Switch a script off without losing it, and back on later. Stop allowing a rule in one press. |
 | **To check** | 22 checks across every file, marked Risky, Worth a look or For your information, with a reason and, where safe, a one-press fix (see [RULES.md](RULES.md)). A playing loop whose pedals were removed shows up here too. |
 | **History** | The last 150 tool calls of this session: Not asked, Asked you or Blocked, with the exact rule or script that decided it, and your answer where you were asked. The counts on top are of how each call was decided (not asked, asked you, blocked): a call you approved also ran. A call that was let through and still came back refused says `then refused`. The chart by kind of action counts only the calls that ran. Commands you keep approving show up as suggestions. Risky ones never do. |
-| **Presets** | **Careful**, **Away** and **Sprint**: which one fits, whether Claude asks more or less, and what each one's rules cause. The **Careful** and **Away** cards always show up to six of their rules as written, blocking rules first, with "+N more" when there are more; a pane under 80 columns cuts the text short. The **Sprint** card shows the rules it would allow once it has a suggestion. The counts above the line are of all the preset's rules. |
+| **Presets** | **Careful**, **Away** and **Sprint**, each judged against `settings.local.json` as the pane last read it: every 4 seconds, after each change the pane makes, and on **Refresh**. A card that is off counts and lists only what **Apply** would add ("+3 ask first"): rules as written, blocking first, as many whole rules as fit in about twice the pane's width (six at most; a first rule longer than that is cut), then "+N more". When some of the preset's rules are already in the file (same text in the same list), it says how many; when all are, that Apply only turns the preset on; when the file can't be read as settings, that it can't tell, and Apply writes nothing. After a press that writes, the notice says how many rules it added. A card that is on counts and lists which of its rules are in the file ("In place: 34 ask first", no "+"), and its top line says how many are missing, if any. **Turn off** removes the rules that preset added, plus any it took over from a preset turned off before it, except those another preset that is on needs, so it can remove fewer than the card shows. **Sprint** shows what it would allow once it has a suggestion, and asks first. **? Explain** adds which one fits and whether Claude asks more or less, and gives the counts as a sentence. |
 
 It also works where no board is drawn (Remote Control, `claude -p`):
 

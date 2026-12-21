@@ -1593,6 +1593,65 @@ export function profileRules(id: string, applied: Applied): Applied {
   return { allow: [...(patch.allow ?? [])], ask: [...(patch.ask ?? [])], deny: [...(patch.deny ?? [])] }
 }
 
+/**
+ * What a preset's card says about one reading of settings.local.json (`local`).
+ *
+ * Off: `add` is what applyPatch adds to `local`. Apply makes the same call on
+ * the file as it reads it at the press, so the card and the press agree while
+ * the file has not changed in between. A rule counts as already there only
+ * when the file holds the same text in the same list. `total` is the preset's
+ * whole list, each rule once; `already` is how many of those the file holds.
+ *
+ * On: `held` is what the preset stands for and `local` still holds, each rule
+ * once. It is not what Turn off removes: that is only what the preset added
+ * itself. `missing` is the board's own "rules missing" count.
+ *
+ * `unreadable`: the file is not one JSON object. The card then claims nothing
+ * about what is in it, and Apply writes nothing.
+ */
+export type PresetCard =
+  | { state: 'off'; add: Applied; total: number; already: number; unreadable: boolean }
+  | { state: 'on'; held: Applied; missing: number; unreadable: boolean }
+
+export function presetCard(id: string, patch: Patch, applied: Applied | undefined, local: Record<string, unknown>, isBroken: boolean): PresetCard {
+  const count = (a: Applied): number => a.allow.length + a.ask.length + a.deny.length
+  if (applied) {
+    const held: Applied = { allow: [], ask: [], deny: [] }
+    if (isBroken) return { state: 'on', held, missing: 0, unreadable: true }
+    const stands = profileRules(id, applied)
+    const gone = missingRules(local, stands)
+    const lost = new Set(gone)
+    for (const list of ['allow', 'ask', 'deny'] as const) held[list] = [...new Set(stands[list])].filter(r => !lost.has(`${list} ${r}`))
+    return { state: 'on', held, missing: gone.length, unreadable: false }
+  }
+  const total = count(applyPatch({}, patch).added)
+  if (isBroken) return { state: 'off', add: { allow: [], ask: [], deny: [] }, total, already: 0, unreadable: true }
+  const add = applyPatch(local, patch).added
+  return { state: 'off', add, total, already: total - count(add), unreadable: false }
+}
+
+/**
+ * Rules as written, on one line of at most `limit` characters: whole rules
+ * while they fit (six at most), then "+N more" for every rule not shown. The
+ * rules on the line plus N is always the number of rules given, at any width.
+ * Only a first rule too long to fit by itself is cut, and it keeps its count.
+ */
+export function ruleLine(rules: readonly string[], limit: number): string {
+  if (rules.length === 0) return ''
+  const more = (rest: number): string => (rest > 0 ? ` · +${rest} more` : '')
+  let text = ''
+  let shown = 0
+  for (const rule of rules.slice(0, 6)) {
+    const next = shown === 0 ? rule : `${text} · ${rule}`
+    if (shown > 0 && next.length + more(rules.length - shown - 1).length > limit) break
+    text = next
+    shown++
+  }
+  const end = more(rules.length - shown)
+  if (text.length + end.length <= limit) return text + end
+  return `${text.slice(0, Math.max(8, limit - end.length - 1))}…${end}`
+}
+
 // ---------------------------------------------------------------------------
 // Undo: the journal keeps what each edit did, never a copy of the file
 // ---------------------------------------------------------------------------

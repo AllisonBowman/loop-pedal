@@ -10,8 +10,10 @@ import {
   inventory,
   lint,
   missingRules,
+  presetCard,
   PROFILES,
   rawSubjectOf,
+  ruleLine,
   redact,
   removeHook,
   restoreHook,
@@ -588,6 +590,152 @@ describe('undo journal', () => {
     const away = PROFILES.find(p => p.id === 'away')!
     expect(profileRules('away', { allow: [], ask: [], deny: [] }).ask).toEqual(away.patch.ask ?? [])
     expect(profileRules('sprint', { allow: ['Bash(npm test *)'], ask: ['x'], deny: ['y'] })).toEqual({ allow: ['Bash(npm test *)'], ask: [], deny: [] })
+  })
+})
+
+describe('what a preset card says', () => {
+  const careful = PROFILES.find(p => p.id === 'careful')!
+  const away = PROFILES.find(p => p.id === 'away')!
+  const count = (a: { allow: string[]; ask: string[]; deny: string[] }) => a.allow.length + a.ask.length + a.deny.length
+
+  test('off: the card holds exactly what applyPatch would add to the file as it is', async () => {
+    const files: Record<string, unknown>[] = [
+      {},
+      { permissions: { deny: ['Read(**/.env)'], ask: ['Bash(curl *)'] } },
+      applyPatch({}, careful.patch).next,
+      applyPatch({}, away.patch).next,
+      { permissions: 'not an object' },
+      { permissions: { deny: 'not a list' } },
+    ]
+    for (const file of files) {
+      for (const profile of [careful, away]) {
+        const card = presetCard(profile.id, profile.patch, undefined, file, false)
+        if (card.state !== 'off') throw new Error('an unapplied preset is off')
+        expect(card.add).toEqual(applyPatch(file, profile.patch).added)
+        expect(card.total).toBe(count(applyPatch({}, profile.patch).added))
+        expect(card.already).toBe(card.total - count(card.add))
+        expect(card.unreadable).toBe(false)
+      }
+    }
+    // The same in plain numbers, so this is not only the function checked against itself.
+    const numbers = (file: Record<string, unknown>) => {
+      const card = presetCard('careful', careful.patch, undefined, file, false)
+      return card.state === 'off' ? [card.add.ask.length, card.add.deny.length, card.add.allow.length, card.already] : []
+    }
+    expect(numbers({})).toEqual([34, 11, 0, 0])
+    expect(numbers({ permissions: { deny: ['Read(**/.env)'], ask: ['Bash(curl *)'] } })).toEqual([33, 10, 0, 2])
+    // A permissions value of the wrong type holds no rules the press would skip: it adds all 45.
+    expect(numbers({ permissions: 'not an object' })).toEqual([34, 11, 0, 0])
+    expect(numbers({ permissions: { deny: 'not a list' } })).toEqual([34, 11, 0, 0])
+  })
+
+  test('off: with Careful in the file, Away adds its own three rules and nothing else', async () => {
+    const card = presetCard('away', away.patch, undefined, applyPatch({}, careful.patch).next, false)
+    expect(card).toEqual({ state: 'off', add: { allow: [], ask: ['Edit(./.claude/**)', 'Edit(./.mcp.json)', 'Edit(~/.claude/**)'], deny: [] }, total: 48, already: 45, unreadable: false })
+    // And the other way round, Careful adds nothing.
+    expect(presetCard('careful', careful.patch, undefined, applyPatch({}, away.patch).next, false)).toEqual({ state: 'off', add: { allow: [], ask: [], deny: [] }, total: 45, already: 45, unreadable: false })
+  })
+
+  test('off: a rule counts as already there only in the same list, with the same text', async () => {
+    const file = { permissions: { allow: ['Read(**/.env)'], deny: ['Read( **/.env )'] } }
+    const card = presetCard('careful', careful.patch, undefined, file, false)
+    if (card.state !== 'off') throw new Error('off')
+    expect(card.add.deny).toContain('Read(**/.env)')
+    expect(card.already).toBe(0)
+  })
+
+  test('off: a rule listed twice is counted once, and a file that cannot be read claims nothing', async () => {
+    const twice = presetCard('sprint', { allow: ['Bash(npm test *)', 'Bash(npm test *)', 'Bash(ls *)'] }, undefined, {}, false)
+    expect(twice).toEqual({ state: 'off', add: { allow: ['Bash(npm test *)', 'Bash(ls *)'], ask: [], deny: [] }, total: 2, already: 0, unreadable: false })
+    expect(presetCard('careful', careful.patch, undefined, {}, true)).toEqual({ state: 'off', add: { allow: [], ask: [], deny: [] }, total: 45, already: 0, unreadable: true })
+  })
+
+  test('on: the card holds what the preset stands for and the file still has', async () => {
+    const applied = applyPatch({}, careful.patch)
+    const whole = presetCard('careful', careful.patch, applied.added, applied.next, false)
+    expect(whole).toEqual({ state: 'on', held: { allow: [], ask: careful.patch.ask ?? [], deny: careful.patch.deny ?? [] }, missing: 0, unreadable: false })
+    // Two rules taken out by hand: they leave the card, and the count of missing rules is the board's own.
+    const perms = applied.next.permissions as Record<string, string[]>
+    const stripped = { permissions: { ...perms, deny: perms.deny!.filter(r => r !== 'Read(**/.env)' && r !== 'Read(~/.ssh/**)') } }
+    const partial = presetCard('careful', careful.patch, applied.added, stripped, false)
+    if (partial.state !== 'on') throw new Error('on')
+    expect(partial.missing).toBe(missingRules(stripped, profileRules('careful', applied.added)).length)
+    expect(partial.missing).toBe(2)
+    expect(partial.held.deny).not.toContain('Read(**/.env)')
+    expect(count(partial.held) + partial.missing).toBe(45)
+    // Careful stands for its whole list even when it added nothing itself; Sprint only for what it recorded.
+    expect(presetCard('careful', careful.patch, { allow: [], ask: [], deny: [] }, applied.next, false)).toEqual(whole)
+    expect(presetCard('sprint', { allow: ['Bash(other *)'] }, { allow: ['Bash(npm test *)'], ask: [], deny: [] }, { permissions: { allow: ['Bash(npm test *)'] } }, false)).toEqual({ state: 'on', held: { allow: ['Bash(npm test *)'], ask: [], deny: [] }, missing: 0, unreadable: false })
+  })
+
+  test('on: an ask-first rule taken out leaves the ask-first count, not only the blocking one', async () => {
+    const applied = applyPatch({}, away.patch)
+    const perms = applied.next.permissions as Record<string, string[]>
+    const stripped = { permissions: { ...perms, ask: perms.ask!.filter(r => r !== 'Bash(curl *)' && r !== 'Edit(./.mcp.json)') } }
+    const card = presetCard('away', away.patch, applied.added, stripped, false)
+    if (card.state !== 'on') throw new Error('on')
+    expect([card.held.ask.length, card.held.deny.length, card.missing]).toEqual([35, 11, 2])
+    expect(card.held.ask).not.toContain('Bash(curl *)')
+    // Every rule gone: nothing held, all 48 missing.
+    expect(presetCard('away', away.patch, applied.added, {}, false)).toEqual({ state: 'on', held: { allow: [], ask: [], deny: [] }, missing: 48, unreadable: false })
+  })
+
+  test('on: an unreadable file claims nothing, neither held nor missing', async () => {
+    const applied = applyPatch({}, careful.patch)
+    expect(presetCard('careful', careful.patch, applied.added, {}, true)).toEqual({ state: 'on', held: { allow: [], ask: [], deny: [] }, missing: 0, unreadable: true })
+  })
+
+  test('on: Sprint with nothing recorded holds nothing and misses nothing; a rule recorded twice is held once', async () => {
+    const file = { permissions: { allow: ['Bash(npm test *)'] } }
+    expect(presetCard('sprint', { allow: ['Bash(npm test *)'] }, { allow: [], ask: [], deny: [] }, file, false)).toEqual({ state: 'on', held: { allow: [], ask: [], deny: [] }, missing: 0, unreadable: false })
+    const twice = { allow: ['Bash(npm test *)', 'Bash(npm test *)', 'Bash(gone *)', 'Bash(gone *)'], ask: [], deny: [] }
+    const card = presetCard('sprint', {}, twice, file, false)
+    if (card.state !== 'on') throw new Error('on')
+    expect(card.held.allow).toEqual(['Bash(npm test *)'])
+    expect(card.missing).toBe(missingRules(file, profileRules('sprint', twice)).length)
+  })
+})
+
+describe('the rule line on a preset card', () => {
+  const rules = ['block Read(**/.env)', 'block Read(**/.env.*)', 'block Read(~/.ssh/**)', 'block Read(~/.aws/**)', 'ask Bash(git push *)', 'ask Bash(curl *)', 'ask Bash(rm *)', 'ask Bash(sudo *)']
+  /** How many rules a line stands for: the ones written on it plus its "+N more". */
+  const standsFor = (line: string): number => {
+    const more = / · \+(\d+) more$/.exec(line)
+    const shown = (more ? line.slice(0, more.index) : line).split(' · ').length
+    return shown + (more ? Number(more[1]) : 0)
+  }
+
+  test('six rules at most, then the count of the rest', async () => {
+    expect(ruleLine([], 80)).toBe('')
+    expect(ruleLine(rules.slice(0, 3), 200)).toBe('block Read(**/.env) · block Read(**/.env.*) · block Read(~/.ssh/**)')
+    expect(ruleLine(rules.slice(0, 6), 200)).toBe(rules.slice(0, 6).join(' · '))
+    expect(ruleLine(rules, 200)).toBe(`${rules.slice(0, 6).join(' · ')} · +2 more`)
+  })
+
+  test('a narrow line shows fewer whole rules and a larger count, and never drops a rule uncounted', async () => {
+    expect(ruleLine(rules, 72)).toBe('block Read(**/.env) · block Read(**/.env.*) · +6 more')
+    expect(ruleLine(rules.slice(0, 4), 72)).toBe('block Read(**/.env) · block Read(**/.env.*) · +2 more')
+    // Three rules of 71 characters fit a 72-character line whole; one character less and the third is counted, not cut.
+    const three = ['ask Edit(./.claude/**)', 'ask Edit(./.mcp.json)', 'ask Edit(~/.claude/**)']
+    expect(ruleLine(three, 72)).toBe(three.join(' · '))
+    expect(ruleLine(three, 71)).toBe(three.join(' · ')) // exactly the limit still fits
+    expect(ruleLine(three, 70)).toBe('ask Edit(./.claude/**) · ask Edit(./.mcp.json) · +1 more')
+    for (let limit = 40; limit <= 240; limit++) {
+      for (let n = 1; n <= rules.length; n++) {
+        const line = ruleLine(rules.slice(0, n), limit)
+        expect(line.length).toBeLessThanOrEqual(limit)
+        expect(standsFor(line)).toBe(n)
+        expect(line).not.toMatch(/…/)
+      }
+    }
+  })
+
+  test('one rule too long for the line is cut, and keeps its count', async () => {
+    const long = `allow Bash(${'x'.repeat(100)})`
+    expect(ruleLine([long], 40)).toBe(`${long.slice(0, 39)}…`)
+    const line = ruleLine([long, 'allow Bash(ls *)', 'allow Bash(pwd)'], 40)
+    expect(line.length).toBeLessThanOrEqual(40)
+    expect(line).toMatch(/^allow Bash\(x+… · \+2 more$/)
   })
 })
 

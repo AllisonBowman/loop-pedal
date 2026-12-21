@@ -333,13 +333,16 @@ export function checksAlt(p: ChecksPicture): string {
 
 // --- Presets: where each one moves the dial -----------------------------------------
 
-/** `partial`: switched on, but some or all of its rules are no longer in the settings file. */
-export type PresetState = 'on' | 'off' | 'partial'
+/**
+ * `partial`: switched on, but some or all of its rules are no longer in the settings file.
+ * `unreadable`: switched on, but the settings file can't be read, so whether its rules are there is unknown.
+ */
+export type PresetState = 'on' | 'off' | 'partial' | 'unreadable'
 /**
  * Fixed words under each pin. Careful and Away sit 66px apart and can both be partial, so the word is short.
  * It is true whether a few of the rules are gone or every one, so it never says how much of the preset is left.
  */
-const PRESET_WORD: Record<PresetState, string> = { on: 'on', off: 'off', partial: 'rules gone' }
+const PRESET_WORD: Record<PresetState, string> = { on: 'on', off: 'off', partial: 'rules gone', unreadable: "can't read" }
 export type DialPicture = { careful: PresetState; away: PresetState; sprint: PresetState }
 
 export function dialSvg(p: DialPicture): string {
@@ -362,22 +365,22 @@ export function dialSvg(p: DialPicture): string {
     ['Sprint', p.sprint, x2 - 44, 'ok'],
   ]
   for (const [name, state, px, tone] of pins) {
-    // Three looks, so a preset that lost rules never reads as fully on: a
-    // filled pin with a tick (on), a hollow red pin with a bar (on, with rules gone from the file), a hollow grey pin (off).
+    // Three looks, so a preset that lost rules, or whose file can't be read, never reads as fully on: a filled pin with
+    // a tick (on), a hollow red pin with a bar (on, with rules gone or the file unreadable), a hollow grey pin (off).
     const isOn = state === 'on'
-    const isPartial = state === 'partial'
+    const isPartial = state === 'partial' || state === 'unreadable'
     parts.push(`<line class="line ${isOn ? `${tone}-l` : isPartial ? 'no-l' : 'mute-l'}" x1="${px}" y1="${y - 26}" x2="${px}" y2="${y - 9}"/>`)
     if (isOn) parts.push(`<circle class="${tone}" cx="${px}" cy="${y}" r="9"/><path class="ink" transform="translate(${px} ${y})" d="M-4 0l3 3.2l5-6.2"/>`)
     else if (isPartial) parts.push(`<circle class="hollow no-l" cx="${px}" cy="${y}" r="8"/><rect class="no" x="${px - 1}" y="${y - 5}" width="2" height="6" rx="1"/><circle class="no" cx="${px}" cy="${y + 4}" r="1.2"/>`)
     else parts.push(`<circle class="hollow mute-l" cx="${px}" cy="${y}" r="8"/>`)
     parts.push(`<text class="t${isOn ? ` ${tone}-t` : isPartial ? ' no-t' : ''}" x="${px}" y="${y - 44}" text-anchor="middle">${name}</text>`)
-    parts.push(`<text class="xs${isPartial ? ' no-t' : ''}" x="${px}" y="${y - 31}" text-anchor="middle">${PRESET_WORD[isOn ? 'on' : isPartial ? 'partial' : 'off']}</text>`)
+    parts.push(`<text class="xs${isPartial ? ' no-t' : ''}" x="${px}" y="${y - 31}" text-anchor="middle">${PRESET_WORD[state]}</text>`)
   }
   return doc(112, parts)
 }
 
 export function dialAlt(p: DialPicture): string {
-  const word = (s: PresetState): string => (s === 'on' ? 'on' : s === 'partial' ? 'on, with rules gone from the file' : 'off')
+  const word = (s: PresetState): string => (s === 'on' ? 'on' : s === 'partial' ? 'on, with rules gone from the file' : s === 'unreadable' ? "on, but its settings file can't be read" : 'off')
   return `Presets on a scale from Claude asks more to asks less: Careful (${word(p.careful)}) and Away (${word(p.away)}) make Claude ask more; Sprint (${word(p.sprint)}) makes it ask less.`
 }
 

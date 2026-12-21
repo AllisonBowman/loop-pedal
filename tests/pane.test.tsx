@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 // A fake machine: a home folder and a project with a messy, realistic setup.
@@ -10,6 +11,7 @@ const LOCAL = `${ROOT}/.claude/settings.local.json`
 
 function machine(on: On, store: Record<string, unknown> = {}, opts: { policy?: Record<string, unknown>; opened?: string[] } = {}) {
   const files = new Map<string, { text: string; version: number }>()
+  let refusing = false
   const put = (path: string, json: unknown) => files.set(path, { text: `${JSON.stringify(json, null, 2)}\n`, version: 1 })
   put(USER, {
     permissions: { allow: ['Bash(*)', 'Bash(git status)'] },
@@ -37,6 +39,7 @@ function machine(on: On, store: Record<string, unknown> = {}, opts: { policy?: R
   on('fs.exists', (_$, e) => ({ value: files.has(e.path) }))
   on('fs.write', (_$, e) => {
     const cur = files.get(e.path)
+    if (refusing) return { value: { isSet: false, version: cur?.version ?? 0 } }
     const want = (e as { ifVersion?: number }).ifVersion
     if (want !== undefined && (cur?.version ?? 0) !== want) return { value: { isSet: false, version: cur?.version ?? 0 } }
     const version = (cur?.version ?? 0) + 1
@@ -58,6 +61,11 @@ function machine(on: On, store: Record<string, unknown> = {}, opts: { policy?: R
   return {
     json: (path: string) => JSON.parse(files.get(path)?.text ?? '{}') as { permissions?: Record<string, string[]>; hooks?: Record<string, unknown> },
     has: (path: string) => files.has(path),
+    /** The file exactly as it is on disk, and a way to leave it in any state, valid JSON or not. */
+    text: (path: string) => files.get(path)?.text,
+    raw: (path: string, text: string) => { files.set(path, { text, version: (files.get(path)?.version ?? 0) + 1 }) },
+    /** Every write fails from now on, as a full disk or a write that lost a race would. */
+    refuseWrites: () => { refusing = true },
     /** Someone else (the agent, an editor) changes a file behind Breadboard's back. */
     edit: (path: string, fn: (json: Record<string, unknown>) => Record<string, unknown>) => {
       const cur = files.get(path)
@@ -321,7 +329,7 @@ test('a profile whose rules were removed behind its back says so', async ($, on)
   expect(String(dial?.props.alt)).toMatch(/Away \(on, with rules gone from the file\)/)
   expect(String(dial?.props.source)).toContain('>rules gone<')
   await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-lint' })
-  expect(await ui.find({ type: 'Text', text: /Away is on, but 1 of its rules are gone/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Away is on, but 1 of its rules is gone/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -597,18 +605,329 @@ test('Presets says when to use each one and what it changes, with the exact rule
   expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeUndefined()
   expect((await ui.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).length).toBe(2)
   expect(await ui.find({ type: 'Text', text: /^What it changes:/ })).toBeUndefined()
+  // At 38 columns the line holds two whole rules, and "+N more" counts every rule it leaves out: 2 + 43 = 45, 2 + 46 = 48.
+  expect((await ui.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).map(t => t.text)).toEqual([
+    'block Read(**/.env) · block Read(**/.env.*) · +43 more',
+    'block Read(**/.env) · block Read(**/.env.*) · +46 more',
+  ])
+  // Nothing is in the file yet, so no card says "already", and no card that is off says "In place:".
+  expect(await ui.find({ type: 'Text', text: / already in settings\.local\.json/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^In place:$/ })).toBeUndefined()
   await ui.press({ key: 'on-careful' })
   expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).toMatch(/Careful \(on\) and Away \(off\)/)
-  // Still there once a preset is on.
-  expect((await ui.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).length).toBe(2)
+  // The press says how many rules it wrote.
+  expect(await ui.find({ type: 'Text', text: /^Applied Careful to this project: added 34 ask-first rules and 11 blocking rules\. Claude Code picks this up live; Undo puts it back\.$/ })).toBeDefined()
+  // Careful is on: its card says what it holds in the file, with no "+", and still shows those rules as written.
+  expect(await ui.find({ type: 'Text', text: /^In place:$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\? 34 ask first$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^✕ 11 blocked$/ })).toBeDefined()
+  expect((await ui.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).length).toBe(1)
+  // Away is off, and 45 of its 48 rules are now in the file: its card counts and lists the three its press would add.
+  expect((await ui.findAll({ type: 'Text', text: /^[?✕✓] \+\d+ / })).map(t => t.text)).toEqual(['? +3 ask first'])
+  expect(await ui.find({ type: 'Text', text: /^45 of its 48 rules are already in settings\.local\.json\.$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\? You're asked if Claude tries to · 3$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^ask Edit\(\.\/\.claude\/\*\*\) · ask Edit\(\.\/\.mcp\.json\) · ask Edit\(~\/\.claude\/\*\*\)$/ })).toBeDefined()
   await ui.press({ key: 'help' })
   expect(await ui.find({ type: 'Text', text: /^Which one fits\?$/ })).toBeDefined()
-  // ? Explain adds the longer sentences; the rule text stays.
-  expect(await ui.find({ type: 'Text', text: /block Read\(\*\*\/\.env\)/ })).toBeDefined()
+  // ? Explain adds the longer sentences. Their numbers are the same ones.
   expect(await ui.find({ type: 'Text', text: /^Claude asks you less often\. It allows only commands you already approved/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^What it changes: Adds \d+ ask-first rules and \d+ blocking rules to this project's private settings file/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^In place now: 34 ask-first rules and 11 blocking rules of this preset, in this project's private settings file \(settings\.local\.json\)\.$/ })).toBeDefined()
+  // How many of the preset's rules are already there is said with ? Explain on as well.
+  expect(await ui.find({ type: 'Text', text: /^45 of its 48 rules are already in settings\.local\.json\.$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^What it changes: Adds 3 ask-first rules to this project's private settings file \(settings\.local\.json\)\.$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^What it changes: Nothing yet\. It learns from the commands you approve\.$/ })).toBeDefined()
   // One rule line per card, not a second copy.
-  expect((await ui.findAll({ type: 'Text', text: /block Read\(\*\*\/\.env\) · / })).length).toBe(2)
+  expect((await ui.findAll({ type: 'Text', text: /^block Read\(\*\*\/\.env\) · / })).length).toBe(1)
+  expect((await ui.findAll({ type: 'Text', text: /^ask Edit\(\.\/\.claude\/\*\*\) · / })).length).toBe(1)
+  await ui.unmount()
+})
+
+type Lists = { deny: string[]; ask: string[]; allow: string[] }
+const asWritten = (l: Lists) => [...l.deny.map(r => `block ${r}`), ...l.ask.map(r => `ask ${r}`), ...l.allow.map(r => `allow ${r}`)]
+/** A card's rule line where six rules fit: the first six as written, then the count of the rest. */
+const sixThenMore = (rules: string[]) => rules.slice(0, 6).join(' · ') + (rules.length > 6 ? ` · +${rules.length - 6} more` : '')
+const ADDS = /^[?✕✓] \+\d+ (ask first|blocked|allowed)$/
+
+/** The Presets tab on a desktop pane 110 columns wide, with what the tests read from it and from the file. */
+async function presetsPane($: Parameters<TestBody>[0], m: ReturnType<typeof machine>) {
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' })
+  const rules = (): Lists => { const p = m.json(LOCAL).permissions ?? {}; return { deny: p.deny ?? [], ask: p.ask ?? [], allow: p.allow ?? [] } }
+  const gained = (before: Lists, after: Lists): Lists => ({ deny: after.deny.filter(r => !before.deny.includes(r)), ask: after.ask.filter(r => !before.ask.includes(r)), allow: after.allow.filter(r => !before.allow.includes(r)) })
+  const texts = async (re: RegExp) => (await ui.findAll({ type: 'Text', text: re })).map(t => String(t.text))
+  return { ui, rules, gained, texts }
+}
+
+test('a preset card counts and lists exactly what its press writes', async ($, on) => {
+  const m = machine(on)
+  // One of the rules Careful and Away share is already in the file, put there by hand.
+  m.edit(LOCAL, () => ({ permissions: { deny: ['Read(**/.env)'] } }))
+  const { ui, rules, gained, texts } = await presetsPane($, m)
+
+  // Careful first, then Away, in the order the cards are drawn: each says one rule fewer than its list.
+  expect(await texts(ADDS)).toEqual(['? +34 ask first', '✕ +10 blocked', '? +37 ask first', '✕ +10 blocked'])
+  expect(await texts(/ already in settings\.local\.json\.$/)).toEqual(['1 of its 45 rules is already in settings.local.json.', '1 of its 48 rules is already in settings.local.json.'])
+  expect(await texts(/^✕ Refused if Claude tries to · \d+$/)).toEqual(['✕ Refused if Claude tries to · 10', '✕ Refused if Claude tries to · 10'])
+  // The rule that is already there is nowhere on either line.
+  expect(await texts(/block Read\(\*\*\/\.env\)( ·|$)/)).toEqual([])
+  expect(await texts(/^In place:$/)).toEqual([])
+  const lines = await texts(/^block Read\(\*\*\/\.env\.\*\) · /)
+  expect(lines.length).toBe(2)
+  let before = rules()
+  await ui.press({ key: 'on-careful' })
+  let got = gained(before, rules())
+  expect([got.ask.length, got.deny.length, got.allow.length]).toEqual([34, 10, 0])
+  // The line the card showed is the first six rules the press wrote, in the order it wrote them, and "+N more" is the rest.
+  expect(lines[0]).toBe(sixThenMore(asWritten(got)))
+  expect(lines[0]).toMatch(/ · \+38 more$/)
+  expect(rules().deny.filter(r => r === 'Read(**/.env)').length).toBe(1) // not written twice
+  // The press says what it wrote.
+  expect(await texts(/^Applied Careful to this project/)).toEqual(['Applied Careful to this project: added 34 ask-first rules and 10 blocking rules. Claude Code picks this up live; Undo puts it back.'])
+
+  // Away next. Its card now shows three rules, as written, and the press writes exactly those three.
+  expect(await texts(ADDS)).toEqual(['? +3 ask first'])
+  expect(await texts(/^\? You're asked if Claude tries to · \d+$/)).toEqual(["? You're asked if Claude tries to · 34", "? You're asked if Claude tries to · 3"])
+  const line = (await texts(/^ask Edit\(/))[0]
+  before = rules()
+  await ui.press({ key: 'on-away' })
+  got = gained(before, rules())
+  expect(asWritten(got).length).toBe(3)
+  expect(line).toBe(sixThenMore(asWritten(got)))
+  expect(await texts(/^Applied Away to this project/)).toEqual(['Applied Away to this project: added 3 ask-first rules. Claude Code picks this up live; Undo puts it back.'])
+  // Both on: neither card claims to add anything, and each says what is in place.
+  expect(await texts(/^[?✕✓] \+\d+ /)).toEqual([])
+  expect(await texts(/^In place:$/)).toEqual(['In place:', 'In place:'])
+  expect(await texts(/^\? \d+ ask first$/)).toEqual(['? 34 ask first', '? 37 ask first'])
+  await ui.unmount()
+})
+
+test('when the file changed after the card was drawn, the press says how many rules it really added', async ($, on) => {
+  const m = machine(on)
+  const { ui, rules, gained, texts } = await presetsPane($, m)
+  await ui.press({ key: 'on-careful' })
+  expect(await texts(ADDS)).toEqual(['? +3 ask first'])
+  // Two blocking rules leave the file behind the pane's back. The card still shows its last reading.
+  m.edit(LOCAL, json => {
+    const perms = json.permissions as Record<string, string[]>
+    return { ...json, permissions: { ...perms, deny: perms.deny!.filter(r => r !== 'Read(**/.env)' && r !== 'Read(~/.ssh/**)') } }
+  })
+  expect(await texts(ADDS)).toEqual(['? +3 ask first'])
+  const before = rules()
+  await ui.press({ key: 'on-away' })
+  const got = gained(before, rules())
+  expect([got.ask.length, got.deny.length]).toEqual([3, 2])
+  expect(await texts(/^Applied Away to this project/)).toEqual(['Applied Away to this project: added 3 ask-first rules and 2 blocking rules. Claude Code picks this up live; Undo puts it back.'])
+  await ui.unmount()
+})
+
+test('a preset card says when its press adds nothing, and counts only the rules still in the file', async ($, on) => {
+  const m = machine(on)
+  const { ui, texts } = await presetsPane($, m)
+  await ui.press({ key: 'on-away' })
+  // Away holds every rule of Careful, so pressing Apply Careful writes nothing and only turns it on. The card says so,
+  // with ? Explain on as well, and never as "Adds 34 ask-first rules".
+  const nothing = 'Adds nothing: all 45 of its rules are already in settings.local.json. Applying turns it on.'
+  expect(await texts(/^Adds nothing: /)).toEqual([nothing])
+  expect(await texts(/^[?✕✓] \+\d+ /)).toEqual([])
+  expect(await texts(/ of its \d+ rules? (is|are) already in settings\.local\.json\.$/)).toEqual([])
+  await ui.press({ key: 'help' })
+  expect(await texts(/^Adds nothing: /)).toEqual([nothing])
+  expect(await texts(/^What it changes: Adds/)).toEqual([])
+  await ui.press({ key: 'help' })
+  const before = m.text(LOCAL)
+  await ui.press({ key: 'on-careful' })
+  expect(m.text(LOCAL)).toBe(before)
+  expect(await ui.find({ key: 'off-careful' })).toBeDefined()
+  expect(await texts(/^Careful is on\. All its rules were already in place\.$/)).toHaveLength(1)
+  expect(await texts(/^✕ 11 blocked$/)).toEqual(['✕ 11 blocked', '✕ 11 blocked'])
+
+  // Someone takes two blocking rules and one ask-first rule out by hand. Each card counts what is still there,
+  // in every place it counts, and stops listing what is gone.
+  m.edit(LOCAL, json => {
+    const perms = json.permissions as Record<string, string[]>
+    return { ...json, permissions: { ...perms, deny: perms.deny!.filter(r => r !== 'Read(**/.env)' && r !== 'Read(~/.ssh/**)'), ask: perms.ask!.filter(r => r !== 'Bash(curl *)') } }
+  })
+  await ui.press({ key: 'refresh' })
+  expect(await texts(/^◐ on, \d+ rules? missing$/)).toEqual(['◐ on, 3 rules missing', '◐ on, 3 rules missing'])
+  expect(await texts(/^✕ \d+ blocked$/)).toEqual(['✕ 9 blocked', '✕ 9 blocked'])
+  expect(await texts(/^\? \d+ ask first$/)).toEqual(['? 33 ask first', '? 36 ask first'])
+  expect(await texts(/^✕ Refused if Claude tries to · \d+$/)).toEqual(['✕ Refused if Claude tries to · 9', '✕ Refused if Claude tries to · 9'])
+  expect(await texts(/^\? You're asked if Claude tries to · \d+$/)).toEqual(["? You're asked if Claude tries to · 33", "? You're asked if Claude tries to · 36"])
+  expect(await texts(/block Read\(\*\*\/\.env\)( ·|$)/)).toEqual([])
+  expect(await texts(/block Read\(~\/\.ssh\/\*\*\)/)).toEqual([])
+  expect(await texts(/^block Read\(\*\*\/\.env\.\*\) · .* · \+(36|39) more$/)).toHaveLength(2)
+  await ui.press({ key: 'help' })
+  const where = "of this preset, in this project's private settings file (settings.local.json)."
+  expect(await texts(/^In place now: /)).toEqual([`In place now: 33 ask-first rules and 9 blocking rules ${where}`, `In place now: 36 ask-first rules and 9 blocking rules ${where}`])
+  expect(await texts(/^What it changes: Adds/)).toEqual([])
+  await ui.press({ key: 'help' })
+
+  // Every rule gone: the card says so, and no longer says "In place:".
+  m.edit(LOCAL, () => ({}))
+  await ui.press({ key: 'refresh' })
+  expect(await texts(/^◐ on, \d+ rules? missing$/)).toEqual(['◐ on, 45 rules missing', '◐ on, 48 rules missing'])
+  expect(await texts(/^None of its rules are in settings\.local\.json\.$/)).toHaveLength(2)
+  expect(await texts(/^In place:$/)).toEqual([])
+  expect(await texts(/^[?✕✓] \+?\d+ (ask first|blocked|allowed)$/)).toEqual([])
+  expect(await texts(/^(block|ask) /)).toEqual([])
+  await ui.press({ key: 'help' })
+  expect(await texts(/^None of its rules are in settings\.local\.json\.$/)).toHaveLength(2)
+  expect(await texts(/^In place now: /)).toEqual([])
+  await ui.unmount()
+})
+
+test('with settings.local.json unreadable, a preset card claims nothing about it, and the press writes nothing', async ($, on) => {
+  const m = machine(on)
+  const { ui, texts } = await presetsPane($, m)
+  await ui.press({ key: 'on-careful' })
+  // The file loses its closing braces: every rule is still in the text, but nothing can read it.
+  const broken = String(m.text(LOCAL)).replace(/\}\s*\}\s*$/, '')
+  m.raw(LOCAL, broken)
+  await ui.press({ key: 'refresh' })
+  const off = "Can't tell what it would add: settings.local.json can't be read (it isn't one JSON object). Apply writes nothing until that is fixed."
+  const held = "Can't tell which of its rules are in settings.local.json: the file can't be read (it isn't one JSON object)."
+  for (const explain of [false, true]) {
+    // Careful is on: its card does not say its rules are gone, or in place. Away is off: its card does not count adds.
+    expect(await texts(/^◐ on, /)).toEqual(["◐ on, file can't be read"])
+    expect(await texts(/^Can't tell which /)).toEqual([held])
+    expect(await texts(/^Can't tell what /)).toEqual([off])
+    expect(await texts(/^None of its rules/)).toEqual([])
+    expect(await texts(/^Nothing to add yet$|^What it changes: Nothing yet\./)).toHaveLength(1)
+    expect(await texts(/^[?✕✓] \+?\d+ (ask first|blocked|allowed)$/)).toEqual([])
+    expect(await texts(/^In place|^What it changes: Adds/)).toEqual([])
+    expect(await texts(/^(block|ask|allow) /)).toEqual([])
+    if (!explain) await ui.press({ key: 'help' })
+  }
+  // The dial and To check say the same as the card: not "rules gone", which the board can't know, and not plainly on.
+  const dial = (await ui.find({ type: 'Svg' }))?.props
+  expect(String(dial?.alt)).toMatch(/Careful \(on, but its settings file can't be read\) and Away \(off\)/)
+  expect(String(dial?.source)).toContain(">can't read<")
+  expect(String(dial?.source)).not.toContain('rules gone')
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await term.findAll({ type: 'Text', text: /^[●◐○] Careful/ })).map(t => t.text)).toEqual(["◐ Careful (can't read file)"])
+  await term.unmount()
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-lint' })
+  expect(await texts(/^Careful is on, but settings\.local\.json can't be read$/)).toHaveLength(1)
+  expect(await texts(/are gone from settings\.local\.json|is gone from settings\.local\.json/)).toEqual([])
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' })
+  await ui.press({ key: 'on-away' })
+  expect(m.text(LOCAL)).toBe(broken)
+  expect(await ui.find({ key: 'on-away' })).toBeDefined()
+  // The notice after the press says the same as the card.
+  expect(await texts(/settings\.local\.json can't be read \(it isn't one JSON object\), so Breadboard won't touch it\. Fix it by hand first\.$/)).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('a settings.local.json that is valid JSON but not one object is unreadable too', async ($, on) => {
+  const m = machine(on)
+  m.raw(LOCAL, '[]')
+  const { ui, texts } = await presetsPane($, m)
+  const off = "Can't tell what it would add: settings.local.json can't be read (it isn't one JSON object). Apply writes nothing until that is fixed."
+  expect(await texts(/^Can't tell what /)).toEqual([off, off])
+  expect(await texts(/^Nothing to add yet$/)).toEqual(['Nothing to add yet'])
+  expect(await texts(/^[?✕✓] \+?\d+ (ask first|blocked|allowed)$/)).toEqual([])
+  await ui.press({ key: 'on-careful' })
+  expect(m.text(LOCAL)).toBe('[]')
+  expect(await ui.find({ key: 'on-careful' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Sprint counts what its press would allow, and once on shows the rule it holds', async ($, on) => {
+  const m = machine(on)
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: `npm test -- --run ${i}` })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' }); await ui.press({ key: 'refresh' })
+  const texts = async (re: RegExp) => (await ui.findAll({ type: 'Text', text: re })).map(t => String(t.text))
+  expect(await texts(/^✓ \+?\d+ allowed$/)).toEqual(['✓ +1 allowed'])
+  expect(await texts(/^✓ Not asked if Claude tries to · \d+$/)).toEqual(['✓ Not asked if Claude tries to · 1'])
+  expect(await texts(/^allow /)).toEqual(['allow Bash(npm test *)'])
+  await ui.press({ key: 'on-sprint' })
+  expect(m.has(LOCAL)).toBe(false) // loosening waits for Confirm
+  await ui.press({ key: 'confirm' })
+  expect(m.json(LOCAL).permissions?.allow).toEqual(['Bash(npm test *)'])
+  expect(await texts(/^Applied Sprint to this project/)).toEqual(['Applied Sprint to this project: added 1 allow rule. Claude Code picks this up live; Undo puts it back.'])
+  // On: no "+", no "Nothing to add yet", and the rule it wrote is on the card as written.
+  expect(await ui.find({ key: 'off-sprint' })).toBeDefined()
+  expect(await texts(/^✓ \+?\d+ allowed$/)).toEqual(['✓ 1 allowed'])
+  expect(await texts(/^✓ Not asked if Claude tries to · \d+$/)).toEqual(['✓ Not asked if Claude tries to · 1'])
+  expect(await texts(/^allow /)).toEqual(['allow Bash(npm test *)'])
+  expect(await texts(/^Nothing to add yet$/)).toEqual([])
+  await ui.unmount()
+})
+
+test('Sprint turned on when its rule was already in the file says it added none, not that its rules are gone', async ($, on) => {
+  const m = machine(on)
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: `npm test -- --run ${i}` })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' }); await ui.press({ key: 'refresh' })
+  const texts = async (re: RegExp) => (await ui.findAll({ type: 'Text', text: re })).map(t => String(t.text))
+  expect(await texts(/^✓ \+?\d+ allowed$/)).toEqual(['✓ +1 allowed'])
+  // The same rule reaches the file another way before the press.
+  m.edit(LOCAL, () => ({ permissions: { allow: ['Bash(npm test *)'] } }))
+  await ui.press({ key: 'on-sprint' })
+  await ui.press({ key: 'confirm' })
+  expect(await texts(/^Sprint is on\. All its rules were already in place\.$/)).toHaveLength(1)
+  expect(await ui.find({ key: 'off-sprint' })).toBeDefined()
+  expect(await texts(/^It added no rules of its own, so turning it off removes none\.$/)).toHaveLength(1)
+  expect(await texts(/^None of its rules/)).toEqual([])
+  // And turning it off does remove none.
+  await ui.press({ key: 'off-sprint' })
+  if (await ui.find({ key: 'confirm' })) await ui.press({ key: 'confirm' })
+  expect(m.json(LOCAL).permissions?.allow).toEqual(['Bash(npm test *)'])
+  expect(await ui.find({ key: 'on-sprint' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('when the write fails, the notice says so and does not claim any rules were added', async ($, on) => {
+  const m = machine(on)
+  const { ui, texts } = await presetsPane($, m)
+  m.refuseWrites()
+  await ui.press({ key: 'on-careful' })
+  expect(m.has(LOCAL)).toBe(false)
+  expect(await texts(/^Applied Careful/)).toEqual([])
+  expect(await texts(/^That file changed while you were looking \(or could not be written\)\. Board refreshed: press again\.$/)).toHaveLength(1)
+  expect(await ui.find({ key: 'on-careful' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Sprint whose one rule is already in the file says Apply adds nothing and asks first', async ($, on) => {
+  const m = machine(on)
+  // The rule is in the file with two spaces. Suggestions compare rules with spaces collapsed, the press compares them
+  // exactly, so today this is how Sprint can offer a rule the file already holds.
+  m.edit(LOCAL, () => ({ permissions: { allow: ['Bash(ls  -la)'] } }))
+  on('tool.check', () => ({ decision: 'ask', reason: 'no rule allows it' }))
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'allow' as const } }))
+  on('tool.call', () => ({ result: { stdout: 'ok' } }))
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: 'ls  -la' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-breadboard' }); await ui.press({ key: 'tab-profiles' }); await ui.press({ key: 'refresh' })
+  const texts = async (re: RegExp) => (await ui.findAll({ type: 'Text', text: re })).map(t => String(t.text))
+  const nothing = 'Adds nothing: its one rule is already in settings.local.json. Applying asks you to confirm, then turns it on.'
+  expect(await texts(/^Adds nothing: /)).toEqual([nothing])
+  expect(await texts(/^✓ \+?\d+ allowed$/)).toEqual([])
+  expect(await texts(/ already in settings\.local\.json\.$/)).toEqual([])
+  // The same with ? Explain on: not "Nothing yet", which is for a Sprint that has nothing to offer.
+  await ui.press({ key: 'help' })
+  expect(await texts(/^Adds nothing: /)).toEqual([nothing])
+  expect(await texts(/^What it changes: Nothing yet/)).toEqual([])
+  await ui.press({ key: 'help' })
+  // It does ask first, writes nothing, and then says it added none.
+  const before = m.text(LOCAL)
+  await ui.press({ key: 'on-sprint' })
+  expect(await ui.find({ key: 'confirm' })).toBeDefined()
+  await ui.press({ key: 'confirm' })
+  expect(m.text(LOCAL)).toBe(before)
+  expect(await texts(/^It added no rules of its own, so turning it off removes none\.$/)).toHaveLength(1)
   await ui.unmount()
 })
 

@@ -125,6 +125,17 @@ describe('the presets dial', () => {
     expect(dialAlt({ careful: 'on', away: 'partial', sprint: 'off' })).toBe('Presets on a scale from Claude asks more to asks less: Careful (on) and Away (on, with rules gone from the file) make Claude ask more; Sprint (off) makes it ask less.')
   })
 
+  test('a preset whose settings file cannot be read is drawn hollow, with its own words, not "rules gone"', () => {
+    const svg = dialSvg({ careful: 'unreadable', away: 'unreadable', sprint: 'off' })
+    expect(svg).toContain(`<text class="xs no-t" ${label(62, "can't read")}`)
+    expect(svg).toContain(`<text class="xs no-t" ${label(128, "can't read")}`)
+    expect(svg).not.toContain('rules gone')
+    expect((svg.match(/<path class="ink"/g) ?? []).length).toBe(0)
+    expect(svg).toContain(`<circle class="hollow no-l" cx="62" cy="74" r="8"/>`)
+    expect("can't read".length).toBeLessThanOrEqual(11)
+    expect(dialAlt({ careful: 'unreadable', away: 'off', sprint: 'off' })).toBe("Presets on a scale from Claude asks more to asks less: Careful (on, but its settings file can't be read) and Away (off) make Claude ask more; Sprint (off) makes it ask less.")
+  })
+
   test('Careful and Away can both have lost rules, and each says so under its own pin', () => {
     // Every Careful rule is also an Away rule, so removing one leaves both in this state.
     const svg = dialSvg({ careful: 'partial', away: 'partial', sprint: 'off' })

@@ -27,6 +27,8 @@ import {
   SOURCE_LABEL,
   SOURCE_ROLE,
   applyPatch,
+  presetCard,
+  ruleLine,
   briefing,
   classifyCommand,
   classifyRule,
@@ -221,7 +223,7 @@ async function editFile(
   const p = await resolvePaths($)
   if (!isSettingsPath(p, path)) return { ok: false, message: `Refused: ${path} is not one of this session's settings files.` }
   const file = await readJsonFile($, path)
-  if (file.isBroken) return { ok: false, message: `${path} isn't valid JSON, so Breadboard won't touch it. Fix it by hand first.` }
+  if (file.isBroken) return { ok: false, message: `${path} can't be read (it isn't one JSON object), so Breadboard won't touch it. Fix it by hand first.` }
   if (file.version === null) return { ok: false, message: `Can't tell whether ${path} changed since it was read, so Breadboard won't write it.` }
   const edit = fn(file.json)
   if (edit === null) return { ok: false, message: 'Nothing to change: it may already be gone. Board refreshed.' }
@@ -331,19 +333,31 @@ async function buildSnapshot($: $T): Promise<Snapshot> {
 
   const parked = await readParked($, p)
   const profiles = await readProfiles($, p)
-  const local = layers.find(l => l.source === 'local')?.settings ?? {}
+  const localLayer = layers.find(l => l.source === 'local')
+  const local = localLayer?.settings ?? {}
   const findings = lint(layers as Layer[], { missingScripts: missing })
   for (const [id, applied] of Object.entries(profiles)) {
+    const name = PROFILES.find(x => x.id === id)?.name ?? id
+    // A file that can't be read is not a file whose rules are gone: say what is known, and count nothing missing.
+    if (localLayer?.isBroken) {
+      findings.unshift({
+        id: `profile-unreadable:${id}`,
+        severity: 'high',
+        title: `${name} is on, but settings.local.json can't be read`,
+        detail: `Breadboard can't tell which of ${name}'s rules are in it, and won't change the file until it is one JSON object again. Fix it by hand.`,
+        itemIds: [],
+      })
+      continue
+    }
     // Judged against everything the profile stands for, including rules that
     // were already there or that another profile added first.
     const gone = missingRules(local, profileRules(id, applied))
     applied.missing = gone
     if (gone.length > 0) {
-      const name = PROFILES.find(x => x.id === id)?.name ?? id
       findings.unshift({
         id: `profile-missing:${id}`,
         severity: 'high',
-        title: `${name} is on, but ${gone.length} of its rules are gone from settings.local.json`,
+        title: `${name} is on, but ${gone.length} of its rules ${gone.length === 1 ? 'is' : 'are'} gone from settings.local.json`,
         detail: `Something removed them since ${name} was applied (an edit, the agent, or another tool): ${gone.slice(0, 4).join(', ')}${gone.length > 4 ? '…' : ''}. Turn ${name} off and on again to put them back.`,
         itemIds: [],
       })
@@ -539,13 +553,16 @@ async function applyProfile($: $T, id: string, pending: Pending | null): Promise
     await refresh($, true)
     return say($, `${profile.name} is on. All its rules were already in place.`)
   }
-  const { message } = await editFile($, p.files.local, `Applied ${profile.name} to this project`, json => {
+  // What this press wrote, from the file as it was at the press. The card was drawn from an earlier reading.
+  let wrote: Applied | null = null
+  const { ok, message } = await editFile($, p.files.local, `Applied ${profile.name} to this project`, json => {
     const { next, added } = applyPatch(json, patch)
     if (countRules(added) === 0) return null
+    wrote = added
     return { next, op: { kind: 'add-rules', rules: added }, store: [{ kind: 'profile', key, id, before: prev, after: record(added) }] }
   })
   await refresh($, true)
-  await say($, message)
+  await say($, ok && wrote ? `Applied ${profile.name} to this project: added ${ruleCounts(wrote)}. Claude Code picks this up live; Undo puts it back.` : message)
 }
 
 /**
@@ -2080,28 +2097,30 @@ function PhoneBox(els: Els, $: $T, snap: Snapshot, help: boolean) {
   )
 }
 
-function changeText(id: string, patch: { allow?: string[]; ask?: string[]; deny?: string[] }): string {
-  const parts = [
-    patch.ask?.length ? plural(patch.ask.length, 'ask-first rule') : '',
-    patch.deny?.length ? plural(patch.deny.length, 'blocking rule') : '',
-    patch.allow?.length ? plural(patch.allow.length, 'allow rule') : '',
-  ].filter(Boolean)
-  if (parts.length === 0) return id === 'sprint' ? 'Nothing yet. It learns from the commands you approve.' : 'Nothing to add.'
-  return `Adds ${parts.join(' and ')} to this project's private settings file (settings.local.json).`
+/** "3 ask-first rules and 11 blocking rules", or '' when there are none. */
+function ruleCounts(rules: { allow?: string[]; ask?: string[]; deny?: string[] }): string {
+  return [
+    rules.ask?.length ? plural(rules.ask.length, 'ask-first rule') : '',
+    rules.deny?.length ? plural(rules.deny.length, 'blocking rule') : '',
+    rules.allow?.length ? plural(rules.allow.length, 'allow rule') : '',
+  ].filter(Boolean).join(' and ')
 }
 
 function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boolean) {
   const { Box, Text, Button } = els
-  // On, off, or on with rules gone from the file (some of them or all): the third never reads as plain "on".
+  // The file a preset writes, as the board last read it.
+  const localLayer = snap.layers.find(l => l.source === 'local')
+  // On, off, or on with rules gone from the file (some of them or all), or on with a file that can't be read:
+  // the last two never read as plain "on".
   const state = (id: string): PresetState => {
     const on = snap.profiles[id]
-    return !on ? 'off' : on.missing?.length ? 'partial' : 'on'
+    return !on ? 'off' : localLayer?.isBroken ? 'unreadable' : on.missing?.length ? 'partial' : 'on'
   }
   const dial = { careful: state('careful'), away: state('away'), sprint: state('sprint') }
   const pin = (id: 'careful' | 'away' | 'sprint', name: string) => {
     const st = dial[id]
-    const color = st === 'partial' ? 'error' : st === 'on' ? (id === 'sprint' ? 'success' : 'warning') : undefined
-    return <Text key={`pin-${id}`} bold={st !== 'off'} dimColor={st === 'off'} color={color}>{`${st === 'on' ? '●' : st === 'partial' ? '◐' : '○'} ${name}${st === 'partial' ? ' (rules gone)' : ''}`}</Text>
+    const color = st === 'partial' || st === 'unreadable' ? 'error' : st === 'on' ? (id === 'sprint' ? 'success' : 'warning') : undefined
+    return <Text key={`pin-${id}`} bold={st !== 'off'} dimColor={st === 'off'} color={color}>{`${st === 'on' ? '●' : st === 'off' ? '○' : '◐'} ${name}${st === 'partial' ? ' (rules gone)' : st === 'unreadable' ? " (can't read file)" : ''}`}</Text>
   }
   const scale = drawsPictures && 'Svg' in els ? (
     Picture(els, 'dial-picture', dialSvg(dial), dialAlt(dial))
@@ -2135,31 +2154,58 @@ function PresetsView(els: Els, $: $T, snap: Snapshot, width: number, help: boole
       {chooser}
       {PROFILES.map(profile => {
         const on = snap.profiles[profile.id]
-        const patch = profile.id === 'sprint' ? { allow: snap.suggestions.flatMap(s => s.rules) } : profile.patch
         const guide = PRESET_GUIDE[profile.id]
-        const preview = [...(patch.deny ?? []).map(r => `block ${r}`), ...(patch.ask ?? []).map(r => `ask ${r}`), ...(patch.allow ?? []).map(r => `allow ${r}`)]
+        const patch = profile.id === 'sprint' ? { allow: snap.suggestions.flatMap(s => s.rules) } : profile.patch
+        // The counts, the plain-words rows and the rule line all come from this one value: what Apply would add
+        // to the file as the board last read it, or, once the preset is on, which of its rules are in that file.
+        // The preset's whole list shows only as the M in "N of its M rules". "Rules missing" comes from the snapshot.
+        const card = presetCard(profile.id, patch, on, localLayer?.settings ?? {}, Boolean(localLayer?.isBroken))
+        const shown = card.state === 'on' ? card.held : card.add
+        const plus = card.state === 'on' ? '' : '+'
+        const preview = [...shown.deny.map(r => `block ${r}`), ...shown.ask.map(r => `ask ${r}`), ...shown.allow.map(r => `allow ${r}`)]
+        // Said in place of the counts when there is nothing to count.
+        const nothing =
+          preview.length > 0 ? ''
+          : card.state === 'on'
+            ? card.unreadable ? "Can't tell which of its rules are in settings.local.json: the file can't be read (it isn't one JSON object)."
+              : card.missing > 0 ? 'None of its rules are in settings.local.json.'
+              : 'It added no rules of its own, so turning it off removes none.'
+          : card.total === 0 ? (profile.id === 'sprint' ? 'Nothing to add yet' : 'Nothing to add.')
+          : card.unreadable ? "Can't tell what it would add: settings.local.json can't be read (it isn't one JSON object). Apply writes nothing until that is fixed."
+          : `Adds nothing: ${card.total === 1 ? 'its one rule is' : `all ${card.total} of its rules are`} already in settings.local.json. ${profile.id === 'sprint' ? 'Applying asks you to confirm, then turns it on.' : 'Applying turns it on.'}`
+        const already = card.state === 'off' && preview.length > 0 && card.already > 0
+          ? `${card.already} of its ${plural(card.total, 'rule')} ${card.already === 1 ? 'is' : 'are'} already in settings.local.json.`
+          : ''
+        const where = "this project's private settings file (settings.local.json)"
+        const explained =
+          card.state === 'on' ? (preview.length ? `In place now: ${ruleCounts(shown)} of this preset, in ${where}.` : nothing)
+          : preview.length ? `What it changes: Adds ${ruleCounts(shown)} to ${where}.`
+          : card.total === 0 && profile.id === 'sprint' ? 'What it changes: Nothing yet. It learns from the commands you approve.'
+          : nothing
         return (
           <Box key={`p-${profile.id}`} flexDirection="column" marginTop={1} borderStyle="round" borderColor={on ? 'success' : 'subtle'} paddingX={1}>
             <Box flexDirection="row" columnGap={1} flexWrap="wrap">
               <Text bold color="claude">{profile.name}</Text>
-              {on && on.missing?.length ? <Text color="error">{`◐ on, ${plural(on.missing.length, 'rule')} missing`}</Text> : on ? <Text color="success">● on</Text> : <Text dimColor>off</Text>}
+              {card.state === 'on' && card.unreadable ? <Text color="error">{"◐ on, file can't be read"}</Text> : on && on.missing?.length ? <Text color="error">{`◐ on, ${plural(on.missing.length, 'rule')} missing`}</Text> : on ? <Text color="success">● on</Text> : <Text dimColor>off</Text>}
             </Box>
             {guide ? <Text>{`Use it when ${guide.when}.`}</Text> : null}
             {help && guide ? <Text>{`Claude asks you ${guide.how}. ${guide.why}`}</Text> : null}
             {help ? (
-              <Text>{`What it changes: ${changeText(profile.id, patch)}`}</Text>
+              <Text>{explained}</Text>
             ) : (
               <Box flexDirection="row" columnGap={2} flexWrap="wrap">
-                {patch.ask?.length ? <Text color="warning" bold>{`? +${patch.ask.length} ask first`}</Text> : null}
-                {patch.deny?.length ? <Text color="error" bold>{`✕ +${patch.deny.length} blocked`}</Text> : null}
-                {patch.allow?.length ? <Text color="success" bold>{`✓ +${patch.allow.length} allowed`}</Text> : null}
-                {preview.length === 0 ? <Text dimColor>Nothing to add yet</Text> : null}
+                {card.state === 'on' && preview.length ? <Text dimColor>In place:</Text> : null}
+                {shown.ask.length ? <Text color="warning" bold>{`? ${plus}${shown.ask.length} ask first`}</Text> : null}
+                {shown.deny.length ? <Text color="error" bold>{`✕ ${plus}${shown.deny.length} blocked`}</Text> : null}
+                {shown.allow.length ? <Text color="success" bold>{`✓ ${plus}${shown.allow.length} allowed`}</Text> : null}
+                {nothing ? <Text dimColor>{nothing}</Text> : null}
               </Box>
             )}
+            {already ? <Text dimColor>{already}</Text> : null}
             <Text dimColor>{profile.summary}</Text>
-            {preview.length ? Effects(els, `fx-${profile.id}`, [...(patch.deny ?? []).map(rule => ({ list: 'deny' as const, rule, source: 'local' as const })), ...(patch.ask ?? []).map(rule => ({ list: 'ask' as const, rule, source: 'local' as const })), ...(patch.allow ?? []).map(rule => ({ list: 'allow' as const, rule, source: 'local' as const }))], help ? 12 : 4, 0, { mode: startingMode(snap.layers as Layer[]).mode }) : null}
-            {/* Shown with ? Explain off too: Careful and Away write on one press, so the first of their rules as written are on the card before it. */}
-            {preview.length ? <Text dimColor>{cut(preview.slice(0, 6).join(' · ') + (preview.length > 6 ? ` · +${preview.length - 6} more` : ''), Math.max(40, width * 2))}</Text> : null}
+            {preview.length ? Effects(els, `fx-${profile.id}`, [...shown.deny.map(rule => ({ list: 'deny' as const, rule, source: 'local' as const })), ...shown.ask.map(rule => ({ list: 'ask' as const, rule, source: 'local' as const })), ...shown.allow.map(rule => ({ list: 'allow' as const, rule, source: 'local' as const }))], help ? 12 : 4, 0, { mode: startingMode(snap.layers as Layer[]).mode }) : null}
+            {/* Shown with ? Explain off too: Careful and Away write on one press, so the first of the rules that press adds are on the card, as written, before it. A narrow pane shows fewer rules and a larger "+N more", never a rule cut off without a count. */}
+            {preview.length ? <Text dimColor>{ruleLine(preview, Math.max(40, width * 2))}</Text> : null}
             <Box flexDirection="row" gap={1}>
               {on ? (
                 <Button key={`off-${profile.id}`} label={`Turn ${profile.name} off`} onPress={() => removeProfile($, profile.id, false)} />
