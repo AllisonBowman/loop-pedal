@@ -68,6 +68,11 @@ describe('the story of a session', () => {
   test('a message is one line, cut with … past its limit', () => {
     expect(messageLine('fix the\n  tests   please')).toBe('fix the tests please')
     expect(messageLine('abcdefghij', 6)).toBe('abcde…')
+    // A key pasted into a message is removed before the cut, so no part of it is kept either.
+    const key = `ghp_${'a1B2'.repeat(9)}`
+    expect(messageLine(`use ${key} to push`)).not.toContain('a1B2')
+    expect(messageLine(`use ${key} to push`)).toContain('to push')
+    expect(messageLine(`use ${key} to push`, 20)).not.toContain('a1B2')
   })
 
   test('an earlier message is summed up by what happened to its calls', () => {

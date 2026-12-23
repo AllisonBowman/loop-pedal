@@ -8,7 +8,7 @@ Claude works in a loop: you send a message, then for each tool it uses there's a
 
 ## Pictures first
 
-Every tab leads with a drawing, and the sentences wait behind **? Explain**. In the Desktop app, VS Code and the phone apps the drawings are pictures; the terminal gets short coloured rows that say the same thing.
+The Loop tab and four Breadboard tabs lead with a drawing, and the longer sentences wait behind **? Explain**. **This session** and **Change it** are in words. In the Desktop app, VS Code and the phone apps the drawings are pictures; the terminal gets short coloured rows that say the same thing.
 
 ![The loop, the setup tiles, the decision ladder, the file stack, the history strip and the preset dial](docs/pictures.png)
 
@@ -128,7 +128,7 @@ The step Claude is on opens by itself and shows the full breakdown above; once C
 |---|---|
 | **Line above the prompt** | Loop Pedal, the beat Claude is on, ● when recording, ▶ the loops playing, how many things there are to check, and an **Open** button. |
 | **This session** (opens first) | What Claude Code did with your last message, step by step, in sentences: what you sent, each tool Claude asked to use, what decided whether it ran (the rule and the settings file that holds it, a script, a setting, or the permission mode), what happened, and that Claude handed back to you. Earlier messages are summed up below it. Before your first message it says what is set up for the next one. It says only what the pane recorded: where a call's record names no rule or script, it says so. |
-| **Change it** | Ways to change how this session works, by the step they act on. Each card says what it does, its effect, its risk, and (with **? Explain**) what it writes and how to undo it. **Loop Pedal does these itself** and writes no settings file: a sound when Claude finishes or needs your answer (Chime, Knock or Bell; macOS only), and saying “Claude is done” or what Claude is asking to do aloud with the system voice. The choice is kept in Loop Pedal's store for this project and stops when Loop Pedal is off. **Written into this project's settings**: a command after every edit or when Claude finishes, a note on every message (pedals), the Careful, Away and Sprint presets, and switching a script off. Those cards open the tab where each is made. |
+| **Change it** | Ways to change how this session works, by the step they act on. Each card says what it does, its effect, its risk, and (with **? Explain**) what it writes and how to undo it. **Loop Pedal does these itself** and writes no settings file: a sound when Claude finishes or a call needs permission (Chime, Knock or Bell; macOS only), and saying “Claude is done” or what Claude is asking to do aloud with the system voice. All four start off. Anyone near you can hear a spoken question, which names the command or file. The choice is kept in Loop Pedal's store for this project and stops when Loop Pedal is off. **Written into this project's settings**: a command after every edit or when Claude finishes, a note on every message (pedals), the Careful, Away and Sprint presets, and switching a script off. Those cards open the tab where each is made. |
 | **Loop** | The loop as a picture: 1 You send a message, then 2 Before a tool runs, 3 The tool runs and 4 After a tool runs (repeating for each tool), then 5 Claude finishes. In the Desktop app, VS Code and the phone apps it's a drawn ring with each beat's pedal count and the tools used so far; the terminal draws it in text. Under the ring, each beat that holds pedals lists them, with where each comes from. While Claude works, the beat it's on lights up. |
 | **Your loops** | Saved loops, each a short list of pedals. **Play** writes them into this project's private settings file (asks first, naming every command). **Stop** takes out only what that loop wrote. |
 | **Record a loop** | Press **Record**, work with Claude, press **Stop recording**. Commands that ran (say `npm run lint` after Claude edited files) become suggested pedals. Keep the ones you want, name the loop, save. Or build one by hand. |
@@ -206,6 +206,9 @@ Anthropic already ships phone approvals: **Remote Control** sends permission pro
 - **Pedals are the only hooks Loop Pedal writes, and only into this project's private file.** Play always asks first and names every command in full; the confirm plays exactly what it showed. Saved loops are untrusted: every pedal is checked again when it is listed and when it is played. Recorded commands are only suggestions, each kept by hand, and risky commands are never suggested or played. Stop removes only what that loop wrote, and hands a pedal another playing loop also uses to that loop.
 - **The helper on the Ask tab is tool-less.** It reads a redacted briefing, treats file contents as data and not instructions, and can only suggest.
 
+- **Sounds and speech are off until you turn them on.** They change no verdict and write no settings file.
+- **What it keeps.** For the session: the first 200 characters of your last 30 messages and the last 150 tool calls. Across sessions, in its own store: counts of commands you were asked about with one example of each, saved loops, preset records, switched-off scripts, undo entries and your sound choices. Token-shaped strings are removed from messages, tool calls and examples first; recordings, saved loops, switched-off scripts and undo entries keep commands as written. Nothing is sent anywhere unless you ask the helper a question; then a redacted briefing of your settings and recent decisions goes to a Claude model.
+
 See [SAFETY.md](SAFETY.md) for the threat model.
 
 ## Develop
@@ -215,7 +218,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/ontology.ts` is the classes: what kind of step each beat is, what kind of action each tool is, and what a step does in this project. `hooks/explain.ts` turns a rule or a script into plain words and groups rules by what they cause. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
+`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/ontology.ts` is the classes: what kind of step each beat is, what kind of action each tool is, and what a step does in this project. `hooks/explain.ts` turns a rule or a script into plain words and groups rules by what they cause. `hooks/story.ts` words This session, and `hooks/changes.ts` holds the Change it cards. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
 
 ## License
 

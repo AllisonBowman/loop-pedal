@@ -3,7 +3,7 @@
 // It says only what those records hold. Where a call's record names no rule, script or setting,
 // it says so, and does not guess which one decided.
 
-import { SOURCE_LABEL } from './engine'
+import { SOURCE_LABEL, redact } from './engine'
 import type { ActivityRow, SnapshotLayer, TurnRow } from '../types'
 
 type List = 'allow' | 'ask' | 'deny'
@@ -86,9 +86,9 @@ export function storyOf(turns: readonly TurnRow[], acts: readonly ActivityRow[],
   })
 }
 
-/** A message as the story shows it: one line, at most `max` characters. */
+/** A message as the story keeps and shows it: token-shaped strings removed (before the cut, so none is left in part), one line, at most `max` characters. */
 export function messageLine(text: string, max = 120): string {
-  const one = text.replace(/\s+/g, ' ').trim()
+  const one = redact(text).replace(/\s+/g, ' ').trim()
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
 
