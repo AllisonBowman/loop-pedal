@@ -1,9 +1,17 @@
 // Loop Pedal's state contract: every $.state value the mod keeps, by key.
 
-export type BoardTab = 'loop' | 'home' | 'board' | 'lint' | 'activity' | 'profiles' | 'mechanic'
+export type BoardTab = 'session' | 'changes' | 'loop' | 'home' | 'board' | 'lint' | 'activity' | 'profiles' | 'mechanic'
 
 /** The beat Claude is on in the current turn, as the Loop tab draws it. */
-export type Live = { phase: 'idle' | 'prompt' | 'before' | 'tool' | 'after' | 'finish'; tool: string; subject: string; laps: number }
+export type Live = {
+  phase: 'idle' | 'prompt' | 'before' | 'tool' | 'after' | 'finish'
+  tool: string
+  subject: string
+  /** Tools that ran this turn. A blocked or refused call is not one. */
+  laps: number
+  /** The call named here was blocked or refused, so it stopped at the Gate step. */
+  refused?: boolean
+}
 
 export type SnapshotLayer = {
   source: 'policy' | 'flag' | 'local' | 'project' | 'user'
@@ -82,11 +90,23 @@ export type ActivityRow = {
   setting?: string
   reason?: string
   outcome?: 'ran' | 'refused'
+  /** The call was let through, or you said yes to it, and then it came back refused. */
+  stopped?: boolean
   id?: string
   /** Classified from the full raw command at record time. */
   risk?: 'safe' | 'routine' | 'runs-code' | 'risky' | 'never'
   prefix?: string
+  /** The message (turn) this call came under, when the pane saw that message start. */
+  turn?: string
 }
+
+/** A sound Loop Pedal ships. */
+export type SoundId = 'chime' | 'knock' | 'bell'
+/** The changes Loop Pedal makes itself (no settings file), as kept for one project. Absent means off. */
+export type LiveChanges = { doneSound?: SoundId; askSound?: SoundId; doneSpeak?: boolean; askSpeak?: boolean }
+
+/** A message you sent in this session, as the story of the session tells it. */
+export type TurnRow = { id: string; at: number; text: string }
 
 /** A pending confirmation: the exact words shown and the exact payload confirmed. */
 export type Pending = { kind: 'park' | 'restore' | 'profile' | 'unprofile' | 'allow' | 'undo' | 'phone-auto' | 'phone-connect' | 'loop-play'; arg: string; text: string; rules?: string[] }
@@ -102,9 +122,15 @@ declare module 'claude-code' {
       draft: Draft | null
       snapshot: Shaped<Snapshot | null>
       activity: Shaped<ActivityRow[]>
+      /** The messages you sent in this session, newest last, so the story can tell each turn. */
+      turns: TurnRow[]
+      /** The live changes on for this project, as loaded from Loop Pedal's store. */
+      changes: LiveChanges
       confirm: Pending | null
       notice: string
       mechanic: Mechanic
+      /** Whether the longer explanations are showing. */
+      help: boolean
     }
   }
 }

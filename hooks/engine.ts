@@ -251,6 +251,63 @@ export function parseRule(rule: string): ParsedRule | null {
   return m[2] === undefined ? { tool: m[1]! } : { tool: m[1]!, content: m[2] }
 }
 
+/** A rule and where it sits. `source` is its settings file, `list` the list it is in. */
+export type PlacedRule = { rule: string; source?: Source; list?: 'allow' | 'ask' | 'deny' }
+
+/**
+ * Which folder a path with one leading slash starts in, as a key. The
+ * project's two files share the project folder; your own file, the managed
+ * file and a file named at launch each start in a folder of their own.
+ */
+export const anchorKey = (source: Source | undefined): string => (source === 'user' || source === 'policy' || source === 'flag' ? source : 'project')
+
+/** The pattern of a Read or Edit rule that has one, or undefined for any other rule. */
+export function pathPattern(rule: string): string | undefined {
+  const p = parseRule(rule)
+  return p && (p.tool === 'Read' || p.tool === 'Edit') ? p.content?.trim() : undefined
+}
+
+/**
+ * Whether a blocking or ask-first rule decides every call that an allow rule
+ * with the same text would, so the allow never decides anything. `rules` is
+ * every rule, in the order the files list them.
+ *
+ * The same text is the same rule, except for a Read or Edit path in three cases:
+ * - it starts with "!": that takes paths back out of other rules and refuses nothing itself;
+ * - it starts with one slash: that starts at each rule's own settings file, so
+ *   the two can name different folders;
+ * - it is relative, and a "!" pattern listed after it in the same list of the
+ *   same file takes some paths back out of it. One case is certain not to:
+ *   the rule names one folder as a whole ("build/"), and the "!" pattern
+ *   names something inside that folder. A "!" cannot reopen a file inside a
+ *   folder that is blocked as a whole.
+ */
+const DOT_SEGMENT = /(^|\/)\.\.?(\/|$)/
+
+/** A relative path that names one folder as a whole, such as "build/" or "./a/b/": no wildcard in it. */
+function wholeFolder(path: string): string | undefined {
+  const p = path.replace(/^\.\//, '')
+  return /^[^*?[\]{}!\\]+\/$/.test(p) ? p : undefined
+}
+
+export function sameTextBeats(strict: PlacedRule, loose: PlacedRule, rules: readonly PlacedRule[]): boolean {
+  const path = pathPattern(strict.rule)
+  if (path === undefined) return true
+  if (path.startsWith('!')) return false
+  if (/^\/(?!\/)/.test(path)) return anchorKey(strict.source) === anchorKey(loose.source)
+  if (path.startsWith('//') || path === '~' || path.startsWith('~/')) return true
+  const at = rules.indexOf(strict)
+  const folder = wholeFolder(path)
+  return !rules.some((r, i) => {
+    if (i <= at || r.list !== strict.list || r.source !== strict.source) return false
+    const other = pathPattern(r.rule)
+    if (!other?.startsWith('!')) return false
+    const inside = other.slice(1).replace(/^\.\//, '')
+    // A "." or ".." step in either one would make where it points uncertain, and the "!" pattern holds the folder's own steps.
+    return !(folder !== undefined && inside.length > folder.length && inside.startsWith(folder) && !DOT_SEGMENT.test(inside))
+  })
+}
+
 export type Risk = 'safe' | 'routine' | 'runs-code' | 'risky' | 'never'
 
 export const RISK_ORDER: Record<Risk, number> = { safe: 0, routine: 1, 'runs-code': 2, risky: 3, never: 4 }
@@ -666,6 +723,16 @@ export function classifyCommand(command: string): Classified {
 /** Read-only programs where a wildcard over their arguments is still read-only. */
 const WILDCARD_SAFE = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'diff', 'stat', 'du', 'tree', 'pwd', 'which', 'echo', 'jq'])
 
+/** The two spellings Claude Code's pages say match every command: the bare tool, and "*" alone in the brackets. */
+export const isEveryCommand = (content: string | undefined): boolean => content === undefined || content === '*'
+
+/**
+ * Stars, colons and spaces alone, or empty brackets. "* *" needs a space in the
+ * command, and the pages say nothing of the rest, so none of these is called
+ * every command. Any of them may still let most commands through.
+ */
+export const WILDCARDS_ALONE = 'a pattern of wildcards or empty brackets alone, which may match most shell commands'
+
 /** Classify a permission rule by what it would let through. */
 export function classifyRule(rule: string): Classified {
   const trimmed = rule.trim()
@@ -674,7 +741,8 @@ export function classifyRule(rule: string): Classified {
   if (!p) return { risk: 'risky', why: 'unparsed rule' }
   const content = p.content?.trim()
   if (p.tool === 'Bash' || p.tool === 'PowerShell') {
-    if (content === undefined || content === '' || /^[\s*:]*$/.test(content)) return { risk: 'never', why: 'any shell command at all' }
+    if (isEveryCommand(p.content)) return { risk: 'never', why: 'any shell command at all' }
+    if (content === undefined || content === '' || /^[\s*:]*$/.test(content)) return { risk: 'never', why: WILDCARDS_ALONE }
     const star = content.indexOf('*')
     const trailing = /(\s\*|:\*|\*)$/.test(content)
     if (star === 0) return { risk: 'never', why: 'a leading wildcard matches any program' }
@@ -777,8 +845,25 @@ export const KNOWN_EVENTS = new Set([
   'SessionEnd',
 ])
 
-/** Events where a matcher is ignored (docs: no matcher support). */
-const NO_MATCHER = new Set(['UserPromptSubmit', 'Stop', 'CwdChanged', 'SubagentStop', 'SessionEnd', 'TeammateIdle', 'PostToolBatch', 'Interrupt'])
+/** Events where a matcher is ignored (hooks page: "no matcher support"). */
+const NO_MATCHER = new Set(['UserPromptSubmit', 'PostToolBatch', 'Stop', 'TeammateIdle', 'TaskCreated', 'TaskCompleted', 'WorktreeCreate', 'WorktreeRemove', 'MessageDisplay', 'CwdChanged'])
+
+/** Events whose matcher is compared with the tool's name. */
+export const TOOL_EVENTS: ReadonlySet<string> = new Set(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'PermissionDenied'])
+
+/**
+ * Whether a matcher on a tool event names MCP servers only, and so no tool.
+ *
+ * A matcher made of letters, digits, "_", "-", spaces, "," and "|" is a list
+ * of exact names, split on "|" or ",". An MCP tool's name is
+ * mcp__server__tool, so a name that stops at the server is the name of no tool.
+ * Anything else in the matcher makes it a pattern, which can match.
+ */
+export function matchesNoTool(matcher: string): boolean {
+  if (!/^[A-Za-z0-9_\- ,|]+$/.test(matcher)) return false
+  const names = matcher.split(/[|,]/).map(n => n.trim()).filter(Boolean)
+  return names.length > 0 && names.every(n => n.startsWith('mcp__') && !/^mcp__.+?__.+$/.test(n))
+}
 
 /** Events where a handler's `if` is evaluated; elsewhere a hook with `if` never runs. */
 const IF_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'PermissionDenied', 'PreSkillShellCommand'])
@@ -818,7 +903,10 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
         id: `broad:${r.id}`,
         severity: 'high',
         title: `Allow rule lets through more than it looks: ${r.rule}`,
-        detail: `${c.why}. Claude can run this without asking you. Auto mode also drops rules this broad when it starts, so it behaves differently there.`,
+        // Nothing is said of auto mode for a pattern whose reach is not certain.
+        detail: c.why === WILDCARDS_ALONE
+          ? `${c.why}. Claude can run whatever it matches without asking you.`
+          : `${c.why}. Claude can run this without asking you. Auto mode also drops rules this broad when it starts, so it behaves differently there.`,
         itemIds: [r.id],
         fix: EDITABLE.has(r.source) ? { kind: 'remove-rule', itemId: r.id, tightens: true } : undefined,
       })
@@ -835,11 +923,10 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
   }
 
   // 2. Allow rules that a deny or ask rule elsewhere overrides (dead weight).
-  const denyOrAsk = new Map<string, RuleItem>()
-  for (const r of rules) if (r.list !== 'allow') denyOrAsk.set(r.rule.replace(/\s+/g, ' '), r)
+  const sameText = (a: RuleItem, b: RuleItem): boolean => a.rule.replace(/\s+/g, ' ') === b.rule.replace(/\s+/g, ' ')
   for (const r of rules) {
     if (r.list !== 'allow') continue
-    const hit = denyOrAsk.get(r.rule.replace(/\s+/g, ' '))
+    const hit = [...rules].reverse().find(s => s.list !== 'allow' && sameText(s, r) && sameTextBeats(s, r, rules))
     if (hit) {
       findings.push({
         id: `shadow:${r.id}`,
@@ -971,12 +1058,19 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
         itemIds: [h.id],
       })
     }
-    if (/^mcp__[^_]+(?:_[^_]+)*$/.test(h.matcher) && !h.matcher.includes('__', 5)) {
+    // Only where the matcher is compared with a tool's name. A pattern (mcp__.*) or a list that names a real tool (mcp__memory|Bash) does match.
+    if (TOOL_EVENTS.has(h.event) && matchesNoTool(h.matcher)) {
+      const fixes = h.matcher
+        .split(/[|,]/)
+        .map(n => n.trim().replace(/_+$/, ''))
+        .filter(n => /^mcp__./.test(n))
+        .map(n => `${n}__.*`)
+      const fix = fixes.length === 0 ? '' : ` Use "${fixes.join('|')}" to match every tool on ${fixes.length === 1 ? 'that server' : 'those servers'}.`
       findings.push({
         id: `mcpmatch:${h.id}`,
         severity: 'warn',
         title: `Matcher "${h.matcher}" matches nothing`,
-        detail: `A bare MCP server name matches no tool. Use "${h.matcher}__.*" to match every tool on that server.`,
+        detail: `${fixes.length > 1 ? 'Bare MCP server names match' : 'A bare MCP server name matches'} no tool.${fix}`,
         itemIds: [h.id],
       })
     }
@@ -1054,11 +1148,23 @@ export function lint(layers: readonly Layer[], ctx: LintContext = {}): Finding[]
   // 6. Settings that quietly change everything.
   const disable = effective(layers, 'disableAllHooks')
   if (disable.value === true) {
+    // In the managed file the switch stops every hook. Anywhere else it leaves the managed file's hooks running.
+    const everywhere = disable.source === 'policy'
+    // A managed hook that never runs for a reason of its own (a misspelt event, an "if" its event ignores,
+    // a matcher that matches no tool) is not one that still runs.
+    const neverRuns = (h: HookItem) => findings.some(f => f.id === `event:${h.id}` || f.id === `if:${h.id}` || f.id === `mcpmatch:${h.id}`)
+    const managed = everywhere ? 0 : hooks.filter(h => h.source === 'policy' && !neverRuns(h)).length
+    const off = everywhere ? hooks.length : hooks.filter(h => h.source !== 'policy').length
+    const where = `disableAllHooks is true in ${SOURCE_LABEL[disable.source!]}`
+    const scope = everywhere ? 'on this board' : 'outside the managed file'
+    const stopped = off === 0
+      ? `${where}. No hook ${everywhere ? 'is set on this board' : 'outside the managed file is set'}, so it switches nothing off yet.`
+      : `${where}, so ${off === 1 ? `the 1 hook ${scope} does not run` : `none of the ${off} hooks ${scope} run`}.`
     findings.push({
       id: 'disable-all-hooks',
       severity: 'warn',
-      title: 'All hooks are switched off',
-      detail: `disableAllHooks is true in ${SOURCE_LABEL[disable.source!]}, so none of the ${hooks.length} hooks on this board run (managed hooks excepted).`,
+      title: managed > 0 ? "Hooks are switched off, except your organisation's" : 'All hooks are switched off',
+      detail: managed > 0 ? `${stopped} The ${managed} in the managed file still ${managed === 1 ? 'runs' : 'run'}.` : stopped,
       itemIds: [`${disable.source}|setting|disableAllHooks`],
     })
   }
@@ -1104,8 +1210,10 @@ export type Decision = {
   hook?: string
   setting?: string
   reason?: string
-  /** For asks: whether it ended up running (the person approved). */
+  /** For asks: what the person answered. 'ran' is a yes. */
   outcome?: 'ran' | 'refused'
+  /** The call was let through, or approved, and then came back refused. */
+  stopped?: boolean
   /** Classified from the FULL raw command when it was recorded (never from the redacted, shortened subject). */
   risk?: Risk
   /** Family name for suggestions, computed from the raw command ('' = none). */
@@ -1485,6 +1593,65 @@ export function profileRules(id: string, applied: Applied): Applied {
   return { allow: [...(patch.allow ?? [])], ask: [...(patch.ask ?? [])], deny: [...(patch.deny ?? [])] }
 }
 
+/**
+ * What a preset's card says about one reading of settings.local.json (`local`).
+ *
+ * Off: `add` is what applyPatch adds to `local`. Apply makes the same call on
+ * the file as it reads it at the press, so the card and the press agree while
+ * the file has not changed in between. A rule counts as already there only
+ * when the file holds the same text in the same list. `total` is the preset's
+ * whole list, each rule once; `already` is how many of those the file holds.
+ *
+ * On: `held` is what the preset stands for and `local` still holds, each rule
+ * once. It is not what Turn off removes: that is only what the preset added
+ * itself. `missing` is the board's own "rules missing" count.
+ *
+ * `unreadable`: the file is not one JSON object. The card then claims nothing
+ * about what is in it, and Apply writes nothing.
+ */
+export type PresetCard =
+  | { state: 'off'; add: Applied; total: number; already: number; unreadable: boolean }
+  | { state: 'on'; held: Applied; missing: number; unreadable: boolean }
+
+export function presetCard(id: string, patch: Patch, applied: Applied | undefined, local: Record<string, unknown>, isBroken: boolean): PresetCard {
+  const count = (a: Applied): number => a.allow.length + a.ask.length + a.deny.length
+  if (applied) {
+    const held: Applied = { allow: [], ask: [], deny: [] }
+    if (isBroken) return { state: 'on', held, missing: 0, unreadable: true }
+    const stands = profileRules(id, applied)
+    const gone = missingRules(local, stands)
+    const lost = new Set(gone)
+    for (const list of ['allow', 'ask', 'deny'] as const) held[list] = [...new Set(stands[list])].filter(r => !lost.has(`${list} ${r}`))
+    return { state: 'on', held, missing: gone.length, unreadable: false }
+  }
+  const total = count(applyPatch({}, patch).added)
+  if (isBroken) return { state: 'off', add: { allow: [], ask: [], deny: [] }, total, already: 0, unreadable: true }
+  const add = applyPatch(local, patch).added
+  return { state: 'off', add, total, already: total - count(add), unreadable: false }
+}
+
+/**
+ * Rules as written, on one line of at most `limit` characters: whole rules
+ * while they fit (six at most), then "+N more" for every rule not shown. The
+ * rules on the line plus N is always the number of rules given, at any width.
+ * Only a first rule too long to fit by itself is cut, and it keeps its count.
+ */
+export function ruleLine(rules: readonly string[], limit: number): string {
+  if (rules.length === 0) return ''
+  const more = (rest: number): string => (rest > 0 ? ` · +${rest} more` : '')
+  let text = ''
+  let shown = 0
+  for (const rule of rules.slice(0, 6)) {
+    const next = shown === 0 ? rule : `${text} · ${rule}`
+    if (shown > 0 && next.length + more(rules.length - shown - 1).length > limit) break
+    text = next
+    shown++
+  }
+  const end = more(rules.length - shown)
+  if (text.length + end.length <= limit) return text + end
+  return `${text.slice(0, Math.max(8, limit - end.length - 1))}…${end}`
+}
+
 // ---------------------------------------------------------------------------
 // Undo: the journal keeps what each edit did, never a copy of the file
 // ---------------------------------------------------------------------------
@@ -1647,7 +1814,7 @@ export function briefing(
   if (recent.length === 0) lines.push('- none recorded yet in this session')
   for (const d of recent.slice(-30)) {
     const by = d.rule ? ` rule ${d.rule}` : d.hook ? ` hook ${d.hook}` : d.setting ? ` setting ${d.setting}` : ''
-    lines.push(`- ${d.decision.toUpperCase()} ${d.tool} ${JSON.stringify(d.subject)}${by}${d.reason ? ` (${d.reason})` : ''}${d.outcome ? ` → ${d.outcome}` : ''}`)
+    lines.push(`- ${d.decision.toUpperCase()} ${d.tool} ${JSON.stringify(d.subject)}${by}${d.reason ? ` (${d.reason})` : ''}${d.outcome ? ` → ${d.outcome === 'ran' ? 'approved' : 'refused'}` : ''}${d.stopped ? ' → then refused' : ''}`)
   }
   return redact(lines.join('\n'))
 }

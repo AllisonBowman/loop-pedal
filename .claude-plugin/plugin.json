@@ -1,6 +1,6 @@
 {
   "name": "loop-pedal",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "description": "Loop Pedal: see the loop Claude runs on every message, with the pedals (hooks) set on each beat, live. Record a loop, keep the pedals you want, play it back. Breadboard, the settings board, sits behind it.",
   "author": {
     "name": "Allison Bowman"

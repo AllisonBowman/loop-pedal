@@ -6,12 +6,130 @@ Claude works in a loop: you send a message, then for each tool it uses there's a
 
 ![icon](.claude-plugin/icon.png)
 
+## Pictures first
+
+Every tab leads with a drawing, and the sentences wait behind **? Explain**. In the Desktop app, VS Code and the phone apps the drawings are pictures; the terminal gets short coloured rows that say the same thing.
+
+![The loop, the setup tiles, the decision ladder, the file stack, the history strip and the preset dial](docs/pictures.png)
+
+| Tab | Its picture |
+|---|---|
+| Loop | The ring, with the beat Claude is on lit up. Under it, only the beats that hold pedals. |
+| Overview | Four tiles (run without asking, ask first, blocked, scripts), the ladder one action goes down, and the stack of settings files with the winner on top. |
+| To check | Three counters: Risky, Worth a look, For your info. |
+| History | One bar for how calls were decided, and a strip of the last 40, oldest first and read like text: a disc was not asked, a diamond asked you, a square was blocked. |
+| Presets | A dial from "Claude asks more" to "asks less", with a pin for each preset: filled when it is on, hollow when it is off, and marked "rules gone" when it is on but rules of its own are gone from the file, or "can't read" when the file can't be read. |
+
+A picture only ever holds fixed words and whole numbers, so nothing in a settings file can change one. Rules, commands and confirmations are still shown as exact text.
+
+## What kind of step is this?
+
+Every step of the loop carries two labels: the **class** it belongs to, and what it does **here**, in this project, worked out from your own rules and scripts.
+
+| Step | Class | What Claude Code is doing | A script (hook) here can | "Here" reads like |
+|---|---|---|---|---|
+| 0 When a session starts | **Prepare** | Loads your settings, memory and tools | Add notes for Claude. It can't block anything. | `1 note for Claude` |
+| 1 You send a message | **Receive** | Takes in your message and hands it to Claude | Add context, or refuse the message | `goes straight to Claude` |
+| 2 Before a tool runs | **Gate** | Decides whether the tool may run: stop, ask you, or let through | Stop the tool, change it, or approve what no rule covers. No other step can stop a tool. | `2 scripts can stop it · 4 blocked · 3 ask first · 12 allowed` |
+| 3 The tool runs | **Act** | The tool itself runs | Nothing. The tool is the step. | `Look 14 · Change 5 · Run 9` (calls that ran) |
+| 4 After a tool runs | **Check** | Hands the result back to Claude | Inspect what happened and tell Claude. It can't undo it. | `1 script after edits` |
+| 5 Claude finishes | **Hand back** | The turn returns to you | Run a last check, or send Claude back to work | `straight back to you` |
+
+Inside **Act**, each tool call is one kind of action:
+
+| Class | Tools | What it does |
+|---|---|---|
+| Look | Read, Glob, Grep | Reads or searches files. Changes nothing. |
+| Change | Edit, Write, NotebookEdit | Edits or writes a file |
+| Run | Bash | Runs a shell command |
+| Reach out | WebFetch, WebSearch | Fetches or searches the web |
+| Delegate | Agent | Starts a helper agent with its own loop |
+| Connect | any `mcp__…` tool | Calls a tool from a connected server |
+| Organise | TodoWrite, AskUserQuestion, plan mode | Keeps Claude's own plan, tasks or questions |
+| Other | anything else | A tool Loop Pedal doesn't know yet. Never guessed. |
+
+The class shows as a tag on each step of the ring, under each step's name, in the line above the prompt, and beside every call on History, which also charts the session by kind of action. The classes live in `hooks/ontology.ts`.
+
+## What the numbers cause
+
+A count says how many. Under it, Loop Pedal says what happens because of them: which kind of action, on what, and why it matters, built from your own rules.
+
+```
+2 Before a tool runs
+class Gate
+here  2 scripts can stop it · 4 blocked · 4 ask first · 5 allowed
+✕ Refused if Claude tries to · 4
+  read  any file named .env in this project · anything under ~/.ssh
+        → reads secrets
+  run   rm -rf …
+        → recursive or forced delete
+  no effect · 1 Write(./.claude/**)
+        → a path rule counts only when written as Edit(…), not Write(…)
+? You're asked if Claude tries to · 4
+  edit  anything under .claude in this project
+        → edits agent, git or shell configuration
+  run   git push … · curl … · gh …
+        → publishes to a remote
+· Some shell commands can still reach files these rules cover.
+· A command rule matches the command as written: the same act written another way gets through.
+✓ Not asked if Claude tries to · 5
+  run   any command at all · npm test … · ls … · git status
+        → runs your project's scripts
+  use   create_issue from the github server
+Runs before a command (Bash). It can stop it, change it, or approve what no rule covers
+  ↯ ~/.claude/hooks/last-week-guard.sh
+  ■ Hook script is missing: ~/.claude/hooks/last-week-guard.sh
+```
+
+The same breakdown sits under the ladder on Overview and on each preset card that has rules to show. Under "+34 ask first" it says what the 34 rules the press would add are for; on a card that is on, what the rules in place are for. On Settings, every rule and script has its plain-words meaning beside the exact text. The wording comes from `hooks/explain.ts`.
+
+Each sentence says only what Claude Code does with the rule or script:
+
+| The pane says | Because |
+|---|---|
+| **Refused if Claude tries to** (not "Claude can never") | A rule decides the calls it matches. A command rule matches the command as written: blocking `rm -rf …` does not block `find … -delete`. |
+| **no effect** | Claude Code never applies the rule: a path written as `Write(…)` or `Grep(…)` in place of `Edit(…)` or `Read(…)`, an MCP rule with brackets, a rule on a tool's own field such as `command:`, or a rule that a stricter one always beats (a blocking rule beats ask-first and allow; an ask-first rule beats allow). A rule is called beaten only when that is certain: the same rule, the whole tool, or a command family that holds it. It is still counted, so the totals match the tiles. |
+| **exception** | A blocking or ask-first path that starts with `!` refuses nothing. It takes the paths it matches back out of the relative path rules listed before it in the same file, so an allow rule for those paths still decides them. |
+| **in this project**, **in your ~/.claude folder** | A path starting with one `/` starts at the settings file that holds the rule, not at the disk. Only `//` starts at the disk, and `~/` at your home folder. A path with `..` in it is shown as written, with no folder named. |
+| **whatever matches**, **commands matching** | Claude Code's pages give the pattern no plain meaning, so the pane shows it as written and never says it beats another rule: `Bash(* *)` (it needs a space in the command, so it is not every command), `Bash(:*)`, empty brackets (`Bash()`, `Edit()`, `WebFetch()`), and `Write(*)` or `Grep(*)` anywhere but an allow rule on `Write` or `NotebookEdit`. Only `Bash` and `Bash(*)` read "any command at all", on Overview and on To check alike. To check still flags an allow rule made of wildcards alone, and says it may match most commands. |
+| **the widest rule first** | A row shows four items and then "+N more": any tool at all, then a whole tool or MCP server, then the whole disk or home folder, then the whole project (for a path that starts with one `/`, the whole folder its settings file starts in), then the rest by risk. "any command at all" is never among the hidden ones. |
+| **Never runs:** and the reason | The script is set, and Claude Code skips it: every script is switched off (`disableAllHooks`; set in your own files, it leaves your organisation's scripts running), the event name is misspelt, an `if` sits on an event that doesn't support it, or the matcher of a script set before or after a tool names MCP servers only (`mcp__memory`, or a list of such names), which is the name of no tool. |
+| **A failure isn't reported to Claude** | The script is a Loop Pedal pedal, which always ends in `\|\| exit 1`. |
+
+### In the terminal: one line per step
+
+A terminal panel can be ten rows tall, so there the Loop tab gives each step one line:
+
+```
+○ Waiting for your next message.
+○ 0 When a session starts Prepare ↯3 ■1
+○ 1 You send a message Receive
+○ 2 Before a tool runs Gate ↯1
+○ 3 The tool runs Act
+○ 4 After a tool runs Check ↯1
+○ 5 Claude finishes Hand back ↯2 ▲1 1 off
+↺ 2–4 repeat per tool · ? opens all
+```
+
+| On the line | Means |
+|---|---|
+| `Prepare`, `Gate`, … | The step's class |
+| `↯3` | Three scripts (hooks) are set on this step |
+| `■1` | One finding marked Risky is about a script on this step |
+| `▲1` | One finding marked Worth a look is. A step can carry both marks. |
+| `1 off` | One of the scripts set on this step never runs |
+| `Bash git status finished · 1 done` | The top line while Claude works: the call, and how many tools have run this turn. A call that was blocked or refused reads `was refused` and is not counted, and that includes a call another plugin refused after it was let through. A tool that started and then failed is counted: it ran. When a script rewrote the command, the line names the command that was checked, not the one Claude sent. |
+
+The step Claude is on opens by itself and shows the full breakdown above; once Claude finishes, every step closes again. **? Explain** opens every step at once. The Desktop app, VS Code and the phone apps always show every step open, under the ring.
+
 ## What it does
 
 | Where | What you get |
 |---|---|
 | **Line above the prompt** | Loop Pedal, the beat Claude is on, ● when recording, ▶ the loops playing, how many things there are to check, and an **Open** button. |
-| **Loop** (opens first) | The loop as a picture: 1 You send a message, then 2 Before a tool runs, 3 The tool runs and 4 After a tool runs (repeating for each tool), then 5 Claude finishes. In the Desktop app, VS Code and the phone apps it's a drawn ring with each beat's pedal count and the tools used so far; the terminal draws it in text. Under it, every hook from every settings file sits on its beat, with where it comes from. While Claude works, the beat it's on lights up. |
+| **This session** (opens first) | What Claude Code did with your last message, step by step, in sentences: what you sent, each tool Claude asked to use, what decided whether it ran (the rule and the settings file that holds it, a script, a setting, or the permission mode), what happened, and that Claude handed back to you. Earlier messages are summed up below it. Before your first message it says what is set up for the next one. It says only what the pane recorded: where a call's record names no rule or script, it says so. |
+| **Change it** | Ways to change how this session works, by the step they act on. Each card says what it does, its effect, its risk, and (with **? Explain**) what it writes and how to undo it. **Loop Pedal does these itself** and writes no settings file: a sound when Claude finishes or needs your answer (Chime, Knock or Bell; macOS only), and saying “Claude is done” or what Claude is asking to do aloud with the system voice. The choice is kept in Loop Pedal's store for this project and stops when Loop Pedal is off. **Written into this project's settings**: a command after every edit or when Claude finishes, a note on every message (pedals), the Careful, Away and Sprint presets, and switching a script off. Those cards open the tab where each is made. |
+| **Loop** | The loop as a picture: 1 You send a message, then 2 Before a tool runs, 3 The tool runs and 4 After a tool runs (repeating for each tool), then 5 Claude finishes. In the Desktop app, VS Code and the phone apps it's a drawn ring with each beat's pedal count and the tools used so far; the terminal draws it in text. Under the ring, each beat that holds pedals lists them, with where each comes from. While Claude works, the beat it's on lights up. |
 | **Your loops** | Saved loops, each a short list of pedals. **Play** writes them into this project's private settings file (asks first, naming every command). **Stop** takes out only what that loop wrote. |
 | **Record a loop** | Press **Record**, work with Claude, press **Stop recording**. Commands that ran (say `npm run lint` after Claude edited files) become suggested pedals. Keep the ones you want, name the loop, save. Or build one by hand. |
 | **Breadboard** | The settings board behind the loop: Overview, Settings, To check, History and Presets (see below). |
@@ -28,15 +146,15 @@ Commands are plain words joined by `&&` (no quotes, pipes, redirects or `$`), an
 
 ### Breadboard
 
-Everything says what it does in plain words, with the real term once in brackets, and the exact rule text beside it.
+Everything says what it does in plain words, with the real term once in brackets. Settings shows every rule and script as written, cut to the pane's width. Press **? Explain** on any tab for the longer explanations and the glossary.
 
 | Tab | What you get |
 |---|---|
-| **Overview** | Your setup in numbers, how Claude Code decides on one action (scripts first, then Blocked, Ask first, Allowed, then the mode), which settings file wins, and buttons for what you came to do. |
+| **Overview** | Your setup in numbers, then **Your changes**: every sound, spoken line, preset, playing loop and switched-off script, each with an **Adjust** button to the place it is changed. Then how Claude Code decides on one action (scripts first, then Blocked, Ask first, Allowed, then the mode), which settings file wins, and buttons for what you came to do. The mode shown is the one your files start in; the mode you are in right now shows under the prompt. |
 | **Settings** | Every settings file, highest first, sorted into Blocked (deny), Asks you first (ask), Runs without asking (allow), Scripts on events (hooks) and other settings. Switch a script off without losing it, and back on later. Stop allowing a rule in one press. |
 | **To check** | 22 checks across every file, marked Risky, Worth a look or For your information, with a reason and, where safe, a one-press fix (see [RULES.md](RULES.md)). A playing loop whose pedals were removed shows up here too. |
-| **History** | Every tool call this session: Ran, Asked you or Blocked, with the exact rule or script that decided it. Commands you keep approving show up as suggestions. Risky ones never do. |
-| **Presets** | **Careful**, **Away** and **Sprint**: which one fits, whether Claude asks more or less, and exactly what each adds. |
+| **History** | The last 150 tool calls of this session: Not asked, Asked you or Blocked, with the exact rule or script that decided it, and your answer where you were asked. The counts on top are of how each call was decided (not asked, asked you, blocked): a call you approved also ran. A call that was let through and still came back refused says `then refused`. The chart by kind of action counts only the calls that ran. Commands you keep approving show up as suggestions. Risky ones never do. |
+| **Presets** | **Careful**, **Away** and **Sprint**, each judged against `settings.local.json` as the pane last read it: every 4 seconds, after each change the pane makes, and on **Refresh**. A card that is off counts and lists only what **Apply** would add ("+3 ask first"): rules as written, blocking first, as many whole rules as fit in about twice the pane's width (six at most; a first rule longer than that is cut), then "+N more". When some of the preset's rules are already in the file (same text in the same list), it says how many; when all are, that Apply only turns the preset on; when the file can't be read as settings, that it can't tell, and Apply writes nothing. After a press that writes, the notice says how many rules it added. A card that is on counts and lists which of its rules are in the file ("In place: 34 ask first", no "+"), and its top line says how many are missing, if any. **Turn off** removes the rules that preset added, plus any it took over from a preset turned off before it, except those another preset that is on needs, so it can remove fewer than the card shows. **Sprint** shows what it would allow once it has a suggestion, and asks first. **? Explain** adds which one fits and whether Claude asks more or less, and gives the counts as a sentence. |
 
 It also works where no board is drawn (Remote Control, `claude -p`):
 
@@ -97,7 +215,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/register.tsx` is the mod: the board, the observers and the edits.
+`hooks/engine.ts` is pure logic (no I/O): the lint rules, risk classifier, presets and friction suggestions. `hooks/loop.ts` is pure logic for pedals and loops: beats, checks, quoting, suggestions from a recording, play and stop with ownership, and multi-hook undo. `hooks/ontology.ts` is the classes: what kind of step each beat is, what kind of action each tool is, and what a step does in this project. `hooks/explain.ts` turns a rule or a script into plain words and groups rules by what they cause. `hooks/loopsvg.ts` and `hooks/pictures.ts` draw the pictures from fixed words and whole numbers only. `hooks/register.tsx` is the mod: the board, the observers and the edits.
 
 ## License
 
